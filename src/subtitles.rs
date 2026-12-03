@@ -28,6 +28,12 @@ pub struct TimedWord {
     pub text: String,
 }
 
+#[derive(Debug)]
+pub struct TimedSegment {
+    pub cue: SubtitleCue,
+    pub words: Vec<TimedWord>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CuePolicy {
     pub min_duration_cs: i64,
@@ -43,48 +49,80 @@ pub struct SubtitleQaReport {
     pub warnings: Vec<String>,
 }
 
+pub(crate) fn is_silence_marker(text: &str) -> bool {
+    let text = text.trim();
+    if !(text.starts_with('[') && text.ends_with(']')
+        || text.starts_with('(') && text.ends_with(')'))
+    {
+        return false;
+    }
+    let marker: String = text.chars().filter(char::is_ascii_alphabetic).collect();
+    matches!(
+        marker.to_ascii_lowercase().as_str(),
+        "blankaudio" | "silence" | "nospeech"
+    ) && text
+        .chars()
+        .all(|c| c.is_ascii_alphabetic() || c.is_whitespace() || "[]()_-".contains(c))
+}
+
 pub fn build_cues_from_timed_words(
     words: &[TimedWord],
     policy: CuePolicy,
     pause_split_cs: i64,
 ) -> Vec<SubtitleCue> {
-    let words = words
+    let mut timed: Vec<TimedWord> = Vec::with_capacity(words.len());
+    for word in words
         .iter()
         .filter(|word| word.end_cs > word.start_cs && !word.text.is_empty())
-        .cloned()
-        .collect::<Vec<_>>();
-    if words.is_empty() {
-        return Vec::new();
+    {
+        if let Some(previous) = timed.last_mut()
+            && word.start_cs.saturating_sub(previous.end_cs) >= pause_split_cs.max(1)
+            && is_punctuation_only(&word.text)
+        {
+            // Whisper can timestamp a full stop at the next word after a pause.
+            // It belongs to the preceding text and has no audible duration.
+            previous.text.push_str(word.text.trim());
+        } else {
+            timed.push(word.clone());
+        }
     }
-
     let mut cues = Vec::new();
+    // Balance each uninterrupted speech run independently. A distant utterance
+    // must not change earlier cue lengths or make us rescan the whole transcript.
+    for run in timed
+        .chunk_by(|left, right| right.start_cs.saturating_sub(left.end_cs) < pause_split_cs.max(1))
+    {
+        append_timed_run(run, policy, &mut cues);
+    }
+    cues
+}
+
+fn append_timed_run(words: &[TimedWord], policy: CuePolicy, cues: &mut Vec<SubtitleCue>) {
+    let text = join_timed_words(words);
+    let character_limit = cue_character_limit(&text, policy);
+    let characters = text.chars().count().max(1);
+    let duration_cs = words
+        .last()
+        .expect("non-empty speech run")
+        .end_cs
+        .saturating_sub(words[0].start_cs)
+        .max(1);
+    let parts = characters
+        .div_ceil(character_limit)
+        .max(
+            usize::try_from(ceil_div_positive_i64(
+                duration_cs,
+                policy.max_duration_cs.max(1),
+            ))
+            .unwrap_or(usize::MAX),
+        )
+        .max(1);
+    let character_target = characters.div_ceil(parts);
+    let duration_target_cs =
+        ceil_div_positive_i64(duration_cs, i64::try_from(parts).unwrap_or(i64::MAX))
+            .max(policy.min_duration_cs.max(1));
     let mut start = 0usize;
     while start < words.len() {
-        let remaining_text = join_timed_words(&words[start..]);
-        let character_limit = cue_character_limit(&remaining_text, policy);
-        let remaining_characters = remaining_text.chars().count().max(1);
-        let remaining_duration_cs = words
-            .last()
-            .expect("timed words are non-empty")
-            .end_cs
-            .saturating_sub(words[start].start_cs)
-            .max(1);
-        let desired_parts = remaining_characters
-            .div_ceil(character_limit)
-            .max(
-                usize::try_from(ceil_div_positive_i64(
-                    remaining_duration_cs,
-                    policy.max_duration_cs.max(1),
-                ))
-                .unwrap_or(usize::MAX),
-            )
-            .max(1);
-        let character_target = remaining_characters.div_ceil(desired_parts).max(1);
-        let duration_target_cs = ceil_div_positive_i64(
-            remaining_duration_cs,
-            i64::try_from(desired_parts).unwrap_or(i64::MAX).max(1),
-        )
-        .max(policy.min_duration_cs.max(1));
         let mut end = start;
         let mut preferred_end = None;
         let mut rewind_for_punctuation = false;
@@ -97,12 +135,8 @@ pub fn build_cues_from_timed_words(
             let punctuation_suffix = is_punctuation_only(&words[end].text);
             let exceeds_hard_limit = candidate_text.chars().count() > character_limit;
             let exceeds_hard_duration = duration_cs > policy.max_duration_cs.max(1);
-            let next_pause_cs = words
-                .get(end + 1)
-                .map_or(0, |next| next.start_cs.saturating_sub(words[end].end_cs));
             let natural_boundary = ends_with_strong_punctuation(&candidate_text)
-                || ends_with_soft_punctuation(&candidate_text)
-                || next_pause_cs >= pause_split_cs.max(1);
+                || ends_with_soft_punctuation(&candidate_text);
             let usable_natural_boundary =
                 natural_boundary && !exceeds_hard_limit && !exceeds_hard_duration;
             if end >= start.saturating_add(2) && exceeds_hard_limit && punctuation_suffix {
@@ -148,8 +182,6 @@ pub fn build_cues_from_timed_words(
         }
         start = cue_end + 1;
     }
-
-    cues
 }
 
 fn cue_character_limit(text: &str, policy: CuePolicy) -> usize {
@@ -223,10 +255,22 @@ pub fn optimize_cues(
     media_duration_cs: i64,
     policy: CuePolicy,
 ) -> Vec<SubtitleCue> {
+    optimize_cues_with_origins(cues, media_duration_cs, policy, None)
+}
+
+/// When requested, preserve the input segment IDs that contributed text to
+/// each output cue, including cues split or merged at simultaneous starts.
+pub(crate) fn optimize_cues_with_origins(
+    cues: Vec<SubtitleCue>,
+    media_duration_cs: i64,
+    policy: CuePolicy,
+    origins: Option<&mut Vec<Vec<usize>>>,
+) -> Vec<SubtitleCue> {
+    let mut spans = origins.is_some().then(Vec::<Vec<OriginSpan>>::new);
     let media_duration_cs = media_duration_cs.max(0);
     let min_duration_cs = policy.min_duration_cs.max(1);
     let end_padding_cs = policy.end_padding_cs.max(0);
-    let normalized = cues
+    let mut normalized = cues
         .into_iter()
         .filter_map(|mut cue| {
             cue.text = normalize_cue_text(&cue.text);
@@ -234,6 +278,15 @@ pub fn optimize_cues(
                 return None;
             }
 
+            if let Some(spans) = &mut spans {
+                let segment = cue.index;
+                cue.index = spans.len();
+                spans.push(vec![OriginSpan {
+                    segment,
+                    start: 0,
+                    end: cue.text.len(),
+                }]);
+            }
             cue.start_cs = cue.start_cs.clamp(0, media_duration_cs);
             if cue.start_cs >= media_duration_cs {
                 return None;
@@ -249,9 +302,21 @@ pub fn optimize_cues(
             (cue.end_cs > cue.start_cs).then_some(cue)
         })
         .collect::<Vec<_>>();
-    let mut optimized = normalized
+    merge_simultaneous_cues(&mut normalized, spans.as_mut());
+    let mut optimized = merge_short_cues(normalized, policy, spans.as_mut())
         .into_iter()
-        .flat_map(|cue| split_long_cue(cue, policy))
+        .flat_map(|cue| {
+            // Preserve byte offsets only for text joined from distinct sources.
+            let joined = spans
+                .as_ref()
+                .filter(|s| s[cue.index].len() > 1)
+                .map(|_| cue.text.clone());
+            let mut parts = split_long_cue(cue, policy);
+            if let (Some(text), Some(spans)) = (joined, &mut spans) {
+                trace_split(&text, &mut parts, spans);
+            }
+            parts
+        })
         .map(|mut cue| {
             let minimum_end_cs = cue.start_cs.saturating_add(min_duration_cs);
             cue.end_cs = cue
@@ -263,7 +328,7 @@ pub fn optimize_cues(
         })
         .collect::<Vec<_>>();
 
-    optimized.sort_by_key(|cue| (cue.start_cs, cue.end_cs, cue.index));
+    merge_simultaneous_cues(&mut optimized, spans.as_mut());
 
     for index in 0..optimized.len().saturating_sub(1) {
         let next_start_cs = optimized[index + 1].start_cs;
@@ -273,10 +338,148 @@ pub fn optimize_cues(
     }
 
     optimized.retain(|cue| cue.end_cs > cue.start_cs);
+    if let (Some(groups), Some(spans)) = (origins, spans) {
+        *groups = optimized
+            .iter()
+            .map(|cue| {
+                let mut ids: Vec<_> = spans[cue.index].iter().map(|s| s.segment).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            })
+            .collect();
+    }
     for (index, cue) in optimized.iter_mut().enumerate() {
         cue.index = index + 1;
     }
     optimized
+}
+
+#[derive(Clone, Copy)]
+struct OriginSpan {
+    segment: usize,
+    start: usize,
+    end: usize,
+}
+
+fn trace_split(joined: &str, parts: &mut [SubtitleCue], spans: &mut Vec<Vec<OriginSpan>>) {
+    let mut cursor = 0;
+    for part in parts {
+        // split_text_at_boundaries returns trimmed substrings in source order.
+        let start = cursor
+            + joined[cursor..]
+                .find(&part.text)
+                .expect("split preserved source text");
+        let end = start + part.text.len();
+        let contributing = spans[part.index]
+            .iter()
+            .filter(|s| s.start < end && start < s.end)
+            .map(|s| OriginSpan {
+                segment: s.segment,
+                start: s.start.saturating_sub(start),
+                end: s.end.min(end) - start,
+            })
+            .collect();
+        part.index = spans.len();
+        spans.push(contributing);
+        cursor = end;
+    }
+}
+
+fn merge_simultaneous_cues(
+    cues: &mut Vec<SubtitleCue>,
+    mut spans: Option<&mut Vec<Vec<OriginSpan>>>,
+) {
+    // Stable sorting preserves source order when the recogniser emits tied starts.
+    // A single multiline cue can represent both utterances without a zero-length cue.
+    cues.sort_by_key(|cue| cue.start_cs);
+    cues.dedup_by(|next, first| {
+        if first.start_cs != next.start_cs {
+            return false;
+        }
+        append_cue(first, next, "\n", spans.as_deref_mut());
+        true
+    });
+}
+
+fn merge_short_cues(
+    cues: Vec<SubtitleCue>,
+    policy: CuePolicy,
+    mut spans: Option<&mut Vec<Vec<OriginSpan>>>,
+) -> Vec<SubtitleCue> {
+    // Stay inside the permitted padding without joining across a sentence,
+    // a change of speaker, a sound annotation, or an audible pause.
+    let max_gap_cs = policy.end_padding_cs.clamp(0, 25);
+    let mut merged: Vec<SubtitleCue> = Vec::new();
+    for cue in cues {
+        if let Some(first) = merged.last_mut() {
+            let short = first.end_cs - first.start_cs < policy.min_duration_cs
+                || cue.end_cs - cue.start_cs < policy.min_duration_cs;
+            let gap = cue.start_cs - first.end_cs;
+            let boundary = |text: &str| {
+                text.contains('\n')
+                    || text.starts_with(['-', '—', '–', '[', '(', '（', '【'])
+                    || text.ends_with([']', ')', '）', '】'])
+            };
+            if short
+                && (0..=max_gap_cs).contains(&gap)
+                && cue.end_cs - first.start_cs <= policy.max_duration_cs
+                && !ends_with_strong_punctuation(&first.text)
+                && !boundary(&first.text)
+                && !boundary(&cue.text)
+            {
+                let left = first.text.chars().next_back();
+                let right = cue.text.chars().next();
+                let no_space = right.is_some_and(is_forbidden_line_start)
+                    || left.zip(right).is_some_and(|(a, b)| {
+                        (is_cjk_character(a) || is_forbidden_line_start(a)) && is_cjk_character(b)
+                    });
+                let separator = if no_space { "" } else { " " };
+                let text = format!("{}{separator}{}", first.text, cue.text);
+                if text.chars().count() <= cue_character_limit(&text, policy) {
+                    append_cue(first, &cue, separator, spans.as_deref_mut());
+                    continue;
+                }
+            }
+        }
+        merged.push(cue);
+    }
+    merged
+}
+
+fn append_cue(
+    first: &mut SubtitleCue,
+    next: &SubtitleCue,
+    separator: &str,
+    spans: Option<&mut Vec<Vec<OriginSpan>>>,
+) {
+    if let Some(spans) = spans {
+        let offset = first.text.len() + separator.len();
+        let mut combined = spans[first.index].clone();
+        if combined.len() == 1 {
+            combined[0].end = first.text.len();
+        }
+        // Single-origin parts can share a span from their unsplit parent.
+        // Use the length of the actual part when it is joined to another.
+        if let [other] = spans[next.index].as_slice() {
+            combined.push(OriginSpan {
+                segment: other.segment,
+                start: offset,
+                end: offset + next.text.len(),
+            });
+        } else {
+            combined.extend(spans[next.index].iter().map(|s| OriginSpan {
+                segment: s.segment,
+                start: offset + s.start,
+                end: offset + s.end,
+            }));
+        }
+        first.index = spans.len();
+        spans.push(combined);
+    }
+    first.text.push_str(separator);
+    first.text.push_str(&next.text);
+    first.end_cs = first.end_cs.max(next.end_cs);
 }
 
 fn split_long_cue(cue: SubtitleCue, policy: CuePolicy) -> Vec<SubtitleCue> {
@@ -376,6 +579,15 @@ fn split_text_at_boundaries(text: &str, maximum_characters: usize) -> Vec<String
                 end = earliest_break
                     .saturating_add(relative_end)
                     .saturating_add(1);
+            } else if characters[hard_end - 1].is_alphanumeric()
+                && characters[hard_end].is_alphanumeric()
+                && !is_cjk_character(characters[hard_end - 1])
+                && !is_cjk_character(characters[hard_end])
+                && let Some(space) = characters[start..earliest_break]
+                    .iter()
+                    .rposition(|c| c.is_whitespace())
+            {
+                end = start + space + 1;
             }
             if is_forbidden_line_start(characters[end]) && end > start + 1 {
                 end -= 1;
@@ -562,7 +774,7 @@ fn comparable_cue_text(text: &str) -> String {
         .collect()
 }
 
-fn is_cjk_character(character: char) -> bool {
+pub(crate) fn is_cjk_character(character: char) -> bool {
     matches!(
         character,
         '\u{3400}'..='\u{4dbf}'
@@ -573,7 +785,7 @@ fn is_cjk_character(character: char) -> bool {
     )
 }
 
-fn parse_srt(raw: &str) -> Result<Vec<SrtCue>> {
+pub(crate) fn parse_srt(raw: &str) -> Result<Vec<SrtCue>> {
     let mut cues = Vec::new();
     let normalized = raw
         .trim_start_matches('\u{feff}')
@@ -638,7 +850,7 @@ fn srt_blocks(normalized: &str) -> Vec<String> {
     blocks
 }
 
-fn format_timestamp(total_millis: i64) -> String {
+pub(crate) fn format_timestamp(total_millis: i64) -> String {
     let hours = total_millis / 3_600_000;
     let minutes = (total_millis % 3_600_000) / 60_000;
     let seconds = (total_millis % 60_000) / 1_000;
@@ -827,6 +1039,149 @@ mod tests {
     }
 
     #[test]
+    fn optimizer_regroups_feasible_short_fragments_without_losing_words() {
+        let optimized = optimize_cues(
+            vec![
+                SubtitleCue {
+                    index: 1,
+                    start_cs: 0,
+                    end_cs: 35,
+                    text: "A short".into(),
+                },
+                SubtitleCue {
+                    index: 2,
+                    start_cs: 40,
+                    end_cs: 80,
+                    text: "fragment.".into(),
+                },
+                SubtitleCue {
+                    index: 3,
+                    start_cs: 100,
+                    end_cs: 140,
+                    text: "Next sentence.".into(),
+                },
+            ],
+            200,
+            cue_policy(),
+        );
+        assert_eq!(optimized.len(), 2);
+        assert_eq!(optimized[0].text, "A short fragment.");
+        assert_eq!(optimized[0].start_cs, 0);
+        assert_eq!(optimized[1].text, "Next sentence.");
+        assert!(optimized[0].end_cs <= optimized[1].start_cs);
+        validate_cues(&optimized, cue_policy()).unwrap();
+    }
+
+    #[test]
+    fn short_cue_regrouping_preserves_silence_boundaries_and_readability_limits() {
+        for (first, second, second_start) in [
+            ("First", "later", 100),
+            ("First.", "Next", 40),
+            ("- Speaker one", "- Speaker two", 40),
+            ("first\nsecond", "third", 40),
+            (
+                "One two three four five six seven",
+                "eight nine ten eleven twelve",
+                40,
+            ),
+        ] {
+            let optimized = optimize_cues(
+                vec![
+                    SubtitleCue {
+                        index: 1,
+                        start_cs: 0,
+                        end_cs: 35,
+                        text: first.into(),
+                    },
+                    SubtitleCue {
+                        index: 2,
+                        start_cs: second_start,
+                        end_cs: second_start + 40,
+                        text: second.into(),
+                    },
+                ],
+                300,
+                cue_policy(),
+            );
+            assert!(
+                optimized.len() >= 2,
+                "must not merge {first:?} and {second:?}"
+            );
+            let all_text = optimized
+                .iter()
+                .map(|cue| cue.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                all_text.split_whitespace().collect::<Vec<_>>(),
+                format!("{first} {second}")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                optimized
+                    .windows(2)
+                    .all(|pair| pair[0].end_cs <= pair[1].start_cs)
+            );
+        }
+    }
+
+    #[test]
+    fn short_cue_regrouping_respects_maximum_duration_and_cjk_spacing() {
+        let cues = |second_end, left: &str, right: &str| {
+            vec![
+                SubtitleCue {
+                    index: 1,
+                    start_cs: 0,
+                    end_cs: 35,
+                    text: left.into(),
+                },
+                SubtitleCue {
+                    index: 2,
+                    start_cs: 40,
+                    end_cs: second_end,
+                    text: right.into(),
+                },
+            ]
+        };
+        let too_long = optimize_cues(cues(625, "A short", "fragment"), 700, cue_policy());
+        assert_eq!(too_long.len(), 2);
+        let report = validate_cues(&too_long, cue_policy()).unwrap();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("below"))
+        );
+        let cjk = optimize_cues(cues(80, "你好，", "世界。"), 100, cue_policy());
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].text, "你好，世界。");
+    }
+
+    #[test]
+    fn short_merges_preserve_segment_origins_and_keep_annotations_separate() {
+        let mut origins = Vec::new();
+        let cues = [
+            (31, 0, 35, "A short"),
+            (32, 40, 80, "fragment"),
+            (33, 84, 120, "[Music]"),
+        ]
+        .map(|(index, start_cs, end_cs, text)| SubtitleCue {
+            index,
+            start_cs,
+            end_cs,
+            text: text.into(),
+        });
+        let result =
+            super::optimize_cues_with_origins(cues.to_vec(), 200, cue_policy(), Some(&mut origins));
+        assert_eq!(
+            result.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["A short fragment", "[Music]"]
+        );
+        assert_eq!(origins, [vec![31, 32], vec![33]]);
+    }
+
+    #[test]
     fn timed_words_split_cjk_at_punctuation() {
         let words = vec![
             TimedWord {
@@ -883,6 +1238,53 @@ mod tests {
     }
 
     #[test]
+    fn extending_a_pause_leaves_the_preceding_utterance_intact() {
+        let mut words: Vec<_> = [
+            " The", " quick", " brown", " fox", " jumps", " the", " fence.",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| TimedWord {
+            start_cs: i as i64 * 30,
+            end_cs: (i as i64 + 1) * 30,
+            text: text.into(),
+        })
+        .collect();
+        let expected = build_cues_from_timed_words(&words, cue_policy(), 50);
+        assert_eq!(expected.len(), 1);
+        for next_start in [270, 12_000] {
+            words.push(TimedWord {
+                start_cs: next_start,
+                end_cs: next_start + 100,
+                text: " Next.".into(),
+            });
+            let actual = build_cues_from_timed_words(&words, cue_policy(), 50);
+            assert_eq!(actual.len(), 2);
+            assert_eq!(actual[..1], expected);
+            words.pop();
+        }
+    }
+
+    #[test]
+    fn simultaneous_cues_retain_every_utterance_in_source_order() {
+        let input = [(110, "Yes."), (75, "No."), (90, "Wait.")]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (end_cs, text))| SubtitleCue {
+                index: i + 1,
+                start_cs: 20,
+                end_cs,
+                text: text.into(),
+            })
+            .collect();
+        let cues = optimize_cues(input, 300, cue_policy());
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Yes.\nNo.\nWait.");
+        assert_eq!((cues[0].start_cs, cues[0].end_cs), (20, 125));
+        assert!(validate_cues(&cues, cue_policy()).is_ok());
+    }
+
+    #[test]
     fn timed_words_respect_cjk_character_limit_without_orphaning_punctuation() {
         let words = (0..5)
             .map(|index| TimedWord {
@@ -901,6 +1303,20 @@ mod tests {
         assert!(cues.len() >= 2);
         assert!(cues.iter().all(|cue| cue.text.chars().count() <= 18));
         assert!(cues.iter().all(|cue| !cue.text.starts_with('。')));
+    }
+
+    #[test]
+    fn a_late_full_stop_belongs_to_the_spoken_reply() {
+        let words = [(0, 29, "No"), (160, 164, "."), (164, 197, " Please")].map(
+            |(start_cs, end_cs, text)| TimedWord {
+                start_cs,
+                end_cs,
+                text: text.into(),
+            },
+        );
+        let cues = build_cues_from_timed_words(&words, cue_policy(), 50);
+        assert_eq!(cues.len(), 2);
+        assert_eq!((cues[0].text.as_str(), cues[0].end_cs), ("No.", 29));
     }
 
     #[test]
@@ -978,6 +1394,19 @@ mod tests {
             cue_policy(),
         );
         assert!(optimized.is_empty());
+    }
+
+    #[test]
+    fn fallback_wraps_at_existing_spaces_and_only_splits_overlong_words() {
+        use super::split_text_at_boundaries;
+        let text = "Call Mara tomorrow and send the signed confirmation by email.";
+        let parts = split_text_at_boundaries(text, 16);
+        assert_eq!(parts.join(" "), text);
+        assert!(parts.iter().all(|s| s.chars().count() <= 16));
+        assert_eq!(
+            split_text_at_boundaries("abcdefgh", 3),
+            ["abc", "def", "gh"]
+        );
     }
 
     #[test]

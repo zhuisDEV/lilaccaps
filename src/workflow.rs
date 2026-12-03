@@ -1,5 +1,10 @@
 //! Durable caption projects. Agent output is a reviewable draft; rendering is an
 //! explicit operation bound to the exact captions and assets that were accepted.
+mod initialisation;
+mod publication;
+mod review_settings;
+use review_settings::{StageSettings, authority, read_context};
+
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
@@ -10,17 +15,22 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::caption_agent::{self, ReviewReport, ReviewedCaptions};
-use crate::cli::{WorkflowRenderArgs, WorkflowStartArgs};
-use crate::config::{Config, TranscribeCueConfig, load_config};
+use crate::caption_agent::{self, ReviewContext, ReviewIssue, ReviewReport, ReviewedCaptions};
+use crate::cli::{WorkflowProjectArgs, WorkflowRenderArgs, WorkflowStartArgs};
+use crate::config::{
+    Config, LoadedConfig, TranscribeCueConfig, load_config, validate_transcribe_config,
+};
 use crate::pipelines::{burnin, transcribe};
 use crate::render::burn_in_subtitles_with_watermark;
-use crate::runtime::{ScopedTempPath, atomic_write, ensure_parent_dir, parent_dir};
+use crate::runtime::{
+    ScopedTempPath, atomic_write, copy_verified_video, ensure_parent_dir, file_sha256,
+    finish_sha256, parent_dir, publish_new_file, sync_directory,
+};
 use crate::subtitles::{SrtCue, parse_srt_file, write_srt_file};
 use crate::verification::{probe_video, verify_rendered_video};
 use crate::watermark_presets;
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 3;
 const MANIFEST: &str = "project.json";
 const CONFIG: &str = "config.toml";
 const RAW: &str = "raw.srt";
@@ -35,12 +45,37 @@ struct Project {
     duration_seconds: f64,
     target_language: Option<String>,
     context: String,
+    #[serde(default)]
+    source_context: String,
+    #[serde(default)]
+    translation_context: String,
+    #[serde(default)]
+    source_pre_reviewed: bool,
     watermark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_source: Option<RawSource>,
     raw_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_raw_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    raw_review_issues: Vec<ReviewIssue>,
+    #[serde(default, skip_serializing_if = "transcribe::CoverageGaps::is_empty")]
+    raw_coverage_gaps: transcribe::CoverageGaps,
     source: Option<Stage>,
     target: Option<Stage>,
     acceptance: Option<Acceptance>,
     renders: Vec<RenderRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_render: Option<publication::PendingRender>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawSource {
+    Imported,
+    Transcription,
+    NoSpeech,
+    CoverageReviewRequired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +84,13 @@ struct Stage {
     directory: String,
     input_sha256: String,
     generated_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_report_sha256: Option<String>,
     report_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +101,22 @@ struct ReviewFingerprint {
     source_report_sha256: String,
     target_report_sha256: Option<String>,
     watermark_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qa_policy_sha256: Option<String>,
+}
+
+impl ReviewFingerprint {
+    fn matches_current(&self, current: &Self) -> bool {
+        // Previously accepted revisions did not always bind cue policy. They
+        // still have to pass current issue, caption and asset checks.
+        let mut expected = self.clone();
+        if expected.qa_policy_sha256.is_none() {
+            expected
+                .qa_policy_sha256
+                .clone_from(&current.qa_policy_sha256);
+        }
+        expected == *current
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +125,8 @@ struct Acceptance {
     reviewed_at_unix_seconds: u64,
     note: String,
     issues_acknowledged: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issues_sha256: Option<String>,
     manually_edited_source: bool,
     manually_edited_selected: bool,
     fingerprint: ReviewFingerprint,
@@ -94,6 +153,8 @@ pub struct WorkflowStatus {
     pub selected_subtitles: Option<PathBuf>,
     pub review_file: PathBuf,
     pub issues: Vec<WorkflowIssue>,
+    #[serde(skip_serializing_if = "transcribe::CoverageGaps::is_empty")]
+    pub(crate) coverage_gaps: transcribe::CoverageGaps,
     pub manually_edited_source: bool,
     pub manually_edited_selected: bool,
     pub next_action: String,
@@ -112,7 +173,8 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
     let media = fs::canonicalize(&args.video)
         .with_context(|| format!("cannot open video {}", args.video.display()))?;
     let metadata = probe_video(&media)?;
-    let mut config = load_config(args.config_path)?.config;
+    let local = load_config(args.config_path.clone())?;
+    let mut config = local.config.clone();
     transcribe::apply_transcribe_overrides(&mut config.transcribe, args.engine, args.model, None)?;
     if let Some(language) = args.lang {
         config.transcribe.language = language;
@@ -123,21 +185,23 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
     if target_language.as_ref().is_some_and(String::is_empty) {
         bail!("target language must not be empty");
     }
-    let context = match args.context_file {
-        Some(path) => read_text_bounded(&path, 64 * 1024)?,
-        None => String::new(),
-    };
-    if context.chars().count() > caption_agent::MAX_CONTEXT_CHARACTERS {
-        bail!("caption context is too long; use a glossary or summary under 32,000 characters");
+    let context = read_context(args.context_file)?;
+    let source_context = read_context(args.source_context_file)?;
+    let translation_context = read_context(args.translation_context_file)?;
+    review_settings::combine(&context, &source_context)?;
+    review_settings::combine(&context, &translation_context)?;
+    if !args.subs_reviewed {
+        crate::translate::validate_agent_config(
+            &config.transcribe.cleanup.command,
+            &config.transcribe.cleanup.model,
+            &config.transcribe.cleanup.reasoning_effort,
+            "transcribe.cleanup",
+        )?;
+        caption_agent::validate_batch_config(&config.transcribe.cleanup.batch)?;
     }
-    crate::translate::validate_agent_config(
-        &config.transcribe.cleanup.command,
-        &config.transcribe.cleanup.model,
-        &config.transcribe.cleanup.reasoning_effort,
-        "transcribe.cleanup",
-    )?;
     if target_language.is_some() {
         crate::translate::validate_config(&config.translate)?;
+        caption_agent::validate_batch_config(&config.translate.batch)?;
     }
     let imported = match args.subs {
         Some(path) => {
@@ -152,6 +216,24 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
         }
         None => None,
     };
+    // A new transcription can produce an offline zero-cue outcome or important
+    // raw QA evidence. Only preflight before project creation for known text.
+    if imported.is_some() {
+        if !args.subs_reviewed {
+            crate::translate::preflight_agent(
+                &config.transcribe.cleanup.command,
+                config.transcribe.cleanup.codex_home.as_deref(),
+                "transcribe.cleanup",
+            )?;
+        }
+        if target_language.is_some() {
+            crate::translate::preflight_agent(
+                &config.translate.command,
+                config.translate.codex_home.as_deref(),
+                "translate",
+            )?;
+        }
+    }
     let watermark = args
         .watermark
         .as_ref()
@@ -167,34 +249,55 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
         ))
     });
     ensure_parent_dir(&path)?;
-    fs::create_dir(&path)
-        .with_context(|| format!("project directory must be new: {}", path.display()))?;
+    let _lock = initialisation::initialise(&path, |path| {
+        let mut project = Project {
+            format_version: FORMAT_VERSION,
+            created_with: env!("CARGO_PKG_VERSION").to_owned(),
+            media_sha256: file_sha256(&media)?,
+            media,
+            duration_seconds: metadata.duration_seconds,
+            target_language,
+            context,
+            source_context,
+            translation_context,
+            source_pre_reviewed: args.subs_reviewed,
+            watermark: args.watermark,
+            raw_source: Some(if imported.is_some() {
+                RawSource::Imported
+            } else {
+                RawSource::Transcription
+            }),
+            raw_sha256: None,
+            pending_raw_sha256: None,
+            raw_review_issues: Vec::new(),
+            raw_coverage_gaps: Default::default(),
+            source: None,
+            target: None,
+            acceptance: None,
+            renders: Vec::new(),
+            pending_render: None,
+        };
+        if let Some(preset) = watermark {
+            watermark_presets::snapshot(&preset, &path.join("watermark"))?;
+        }
+        atomic_write(&path.join(CONFIG), toml::to_string_pretty(&config)?)?;
+        if let Some(cues) = imported {
+            write_srt_file(&path.join(RAW), &cues)?;
+            project.raw_sha256 = Some(file_sha256(&path.join(RAW))?);
+        }
+        save_project(path, &project)
+    })?;
     let path = fs::canonicalize(path)?;
-    let _lock = lock_project(&path)?;
-    let project = Project {
-        format_version: FORMAT_VERSION,
-        created_with: env!("CARGO_PKG_VERSION").to_owned(),
-        media_sha256: file_sha256(&media)?,
-        media,
-        duration_seconds: metadata.duration_seconds,
-        target_language,
-        context,
-        watermark: args.watermark,
-        raw_sha256: None,
-        source: None,
-        target: None,
-        acceptance: None,
-        renders: Vec::new(),
+    let options = WorkflowProjectArgs {
+        project: path.clone(),
+        config_path: args.config_path,
+        subs: None,
+        subs_reviewed: false,
+        transcribe: false,
+        review_source: false,
+        retranslate: false,
     };
-    if let Some(preset) = watermark {
-        watermark_presets::snapshot(&preset, &path.join("watermark"))?;
-    }
-    atomic_write(&path.join(CONFIG), toml::to_string_pretty(&config)?)?;
-    save_project(&path, &project)?;
-    if let Some(cues) = imported {
-        write_srt_file(&path.join(RAW), &cues)?;
-    }
-    resume_project(&path, false, false).with_context(|| {
+    resume_project(&path, &options, &local).with_context(|| {
         format!(
             "project retained at {}; use `lilaccaps workflow resume` with this path to continue",
             path.display()
@@ -202,99 +305,322 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
     })
 }
 
-pub fn resume(path: &Path, review_source: bool, retranslate: bool) -> Result<WorkflowStatus> {
-    let path = project_path(path)?;
-    let _lock = lock_project(&path)?;
-    resume_project(&path, review_source, retranslate)
+pub fn resume(args: WorkflowProjectArgs) -> Result<WorkflowStatus> {
+    let locked = initialisation::lock_for_resume(&args.project)?;
+    let local = local_execution_config(&locked.path, args.config_path.as_deref())?;
+    let status = resume_project(&locked.path, &args, &local)
+        .with_context(|| format!("could not resume project {}", locked.path.display()))?;
+    locked.finish();
+    Ok(status)
 }
 
-fn resume_project(path: &Path, review_source: bool, retranslate: bool) -> Result<WorkflowStatus> {
-    let mut project = load_project(path)?;
-    if retranslate && project.target_language.is_none() {
+fn resume_project(
+    path: &Path,
+    args: &WorkflowProjectArgs,
+    local: &LoadedConfig,
+) -> Result<WorkflowStatus> {
+    let (mut project, _) = publication::load_for_update(path)?;
+    if args.retranslate && project.target_language.is_none() {
         bail!("this project has no target language to translate");
     }
     verify_media(&project)?;
     let config = project_config(path)?;
-    if project.raw_sha256.is_none() {
-        if !path.join(RAW).try_exists()? {
-            eprintln!("workflow_stage = transcribe");
-            transcribe::run(
-                project.media.clone(),
-                Some(path.join(CONFIG)),
-                Some(path.join(RAW)),
-                None,
-                None,
-                None,
-                None,
-            )?;
+    let explicit_config = args.config_path.is_some();
+    let raw_path = path.join(RAW);
+    let legacy_input_missing =
+        project.raw_source.is_none() && project.raw_sha256.is_none() && !raw_path.try_exists()?;
+    let empty_checkpoint = matches!(
+        project.raw_source,
+        Some(RawSource::NoSpeech | RawSource::CoverageReviewRequired)
+    );
+    if args.subs.is_some() || args.transcribe {
+        if !legacy_input_missing && !empty_checkpoint {
+            bail!(
+                "--subs and --transcribe require a zero-cue ASR result or a legacy project whose raw input is unknown and missing"
+            );
         }
-        regular_file(&path.join(RAW))?;
+        let raw_exists = fs::symlink_metadata(&raw_path).is_ok();
+        if empty_checkpoint && raw_exists {
+            regular_file(&raw_path)?;
+            // An interrupted explicit import may already have written the SRT.
+            // Adopting it requires the user to select that exact file.
+            let selected = args.subs.as_ref().map(fs::canonicalize).transpose()?;
+            if selected.as_ref() != Some(&fs::canonicalize(&raw_path)?) {
+                bail!(
+                    "an uncheckpointed raw.srt exists; inspect it and explicitly select it with --subs or move it aside before retrying"
+                );
+            }
+        }
+        if let Some(subs) = &args.subs {
+            let cues = parse_srt_file(subs)?;
+            check_cues(
+                &cues,
+                project.duration_seconds,
+                &config.transcribe.cues,
+                "raw",
+            )?;
+            if !raw_exists {
+                write_srt_file(&raw_path, &cues)?;
+            }
+            project.raw_sha256 = Some(file_sha256(&raw_path)?);
+            project.raw_source = Some(RawSource::Imported);
+            project.source_pre_reviewed = args.subs_reviewed;
+            project
+                .raw_coverage_gaps
+                .reanchor(&mut project.raw_review_issues, &cues);
+        } else {
+            project.raw_source = Some(RawSource::Transcription);
+            project.source_pre_reviewed = false;
+            project.raw_review_issues.clear();
+            project.raw_coverage_gaps = Default::default();
+        }
+        project.format_version = FORMAT_VERSION;
+        project.pending_raw_sha256 = None;
+        // A failed explicit retry must leave the prior zero-cue evidence available.
+        if args.subs.is_some() || !empty_checkpoint {
+            save_project(path, &project)?;
+        }
+    } else if empty_checkpoint {
+        let status = status_for(path, &project)?;
+        write_review(path, &project, &status)?;
+        return Ok(status);
+    } else if legacy_input_missing {
+        bail!("{LEGACY_INPUT_RECOVERY}");
+    }
+    if project.raw_sha256.is_none() {
+        if !raw_path.try_exists()? {
+            if project.raw_source != Some(RawSource::Transcription) {
+                bail!("the imported raw.srt checkpoint is missing; restore the imported captions");
+            }
+            require_trusted_runtime(&config, local, explicit_config)?;
+            let mut asr = local.clone();
+            asr.config.transcribe = config.transcribe.clone();
+            // Project model IDs are validated below. A custom writable model path
+            // must come from this invocation's trusted local settings.
+            if asr.config.transcribe.model.path.is_some() {
+                require_matching_setting(
+                    explicit_config,
+                    asr.config.transcribe.model.path == local.config.transcribe.model.path,
+                    "transcribe.model.path",
+                )?;
+                asr.config
+                    .transcribe
+                    .model
+                    .path
+                    .clone_from(&local.config.transcribe.model.path);
+            }
+            asr.config.transcribe.cleanup = local.config.transcribe.cleanup.clone();
+            asr.config.transcribe.cleanup.enabled = false;
+            validate_transcribe_config(&asr.config.transcribe)?;
+            crate::media::ensure_ffmpeg_available()?;
+            eprintln!("workflow_stage = transcribe");
+            // Checkpoint confidence before making raw.srt visible. After an interruption
+            // either ASR restarts, or its captions and confidence evidence are both available.
+            let staging = ScopedTempPath::directory(path, "raw-transcription")?;
+            let staged = staging.path().join(RAW);
+            let output = match transcribe::run_configured(
+                project.media.clone(),
+                &asr,
+                Some(staged.clone()),
+                None,
+                true,
+            ) {
+                Ok(output) => output,
+                Err(error)
+                    if error.is::<transcribe::NoSpeech>()
+                        || error.is::<transcribe::CoverageGaps>() =>
+                {
+                    if let Some(gaps) = error.downcast_ref::<transcribe::CoverageGaps>() {
+                        project.raw_source = Some(RawSource::CoverageReviewRequired);
+                        project.raw_coverage_gaps = gaps.clone();
+                    } else {
+                        project.raw_source = Some(RawSource::NoSpeech);
+                    }
+                    project.raw_review_issues.clear();
+                    project.pending_raw_sha256 = None;
+                    save_project(path, &project)?;
+                    let status = status_for(path, &project)?;
+                    write_review(path, &project, &status)?;
+                    return Ok(status);
+                }
+                Err(error) => return Err(error),
+            };
+            if !staged.try_exists()? {
+                bail!("transcription produced no caption cues; the source review cannot start");
+            }
+            project.raw_review_issues = output.review_issues;
+            project.raw_coverage_gaps = output.coverage_gaps;
+            project.pending_raw_sha256 = Some(file_sha256(&staged)?);
+            save_project(path, &project)?;
+            fs::rename(staged, &raw_path)?;
+            sync_directory(path)?;
+        }
+        regular_file(&raw_path)?;
+        let digest = file_sha256(&raw_path)?;
+        if project
+            .pending_raw_sha256
+            .as_ref()
+            .is_some_and(|expected| expected != &digest)
+            || (project.format_version >= 3 && project.pending_raw_sha256.is_none())
+        {
+            bail!(
+                "uncheckpointed raw.srt differs from the completed transcription; move it aside and resume to transcribe again"
+            );
+        }
         check_cues(
             &parse_srt_file(&path.join(RAW))?,
             project.duration_seconds,
             &config.transcribe.cues,
             "raw",
         )?;
-        project.raw_sha256 = Some(file_sha256(&path.join(RAW))?);
+        project.raw_sha256 = Some(digest);
+        project.pending_raw_sha256 = None;
         save_project(path, &project)?;
     }
     verify_raw(path, &project)?;
-    if project.source.is_none() || review_source {
+    let source_settings = StageSettings::source(&project, &config)?;
+    if project.source.is_none()
+        || args.review_source
+        || source_settings.stale(project.source.as_ref())?
+    {
         eprintln!("workflow_stage = review_source");
         let input = if let Some(stage) = &project.source {
             captions_path(path, stage, "source")?
         } else {
             path.join(RAW)
         };
-        let input_hash = file_sha256(&input)?;
-        let cues = parse_srt_file(&input)?;
+        let (cues, input_hash) = reviewed_input(&input)?;
         check_cues(
             &cues,
             project.duration_seconds,
             &config.transcribe.cues,
             "source",
         )?;
-        let reviewed = caption_agent::review_transcript(
-            &config.runtime.home,
-            &config.transcribe.cleanup,
-            &cues,
-            &project.context,
-        )?;
+        let raw = parse_srt_file(&path.join(RAW))?;
+        let mut prior = project.raw_review_issues.clone();
+        let mut context = ReviewContext::new(&source_settings.context, &raw);
+        let previous = project
+            .source
+            .as_ref()
+            .map(|stage| stage_report(path, stage, "source"))
+            .transpose()?;
+        if let Some(report) = &previous {
+            prior.extend(report.persistent_issues().cloned());
+            context.include_original_wording(report);
+        }
+        if let (Some(stage), Some(target)) = (&project.source, &mut project.target) {
+            // Preserve the source-review binding of older target revisions.
+            target
+                .source_report_sha256
+                .get_or_insert_with(|| stage.report_sha256.clone());
+        }
+        project.raw_coverage_gaps.reanchor(&mut prior, &cues);
+        context.prior_issues = &prior;
+        let (reviewed, execution) = if project.source_pre_reviewed && !args.review_source {
+            let mut report = caption_agent::provided_reviewed_source();
+            report.issues = prior;
+            (ReviewedCaptions { cues, report }, authority(None)?)
+        } else {
+            let runtime = require_trusted_runtime(&config, local, explicit_config)?;
+            let mut cleanup = review_settings::trusted_source(&config, local, explicit_config)?;
+            let execution = authority(Some((
+                runtime,
+                &cleanup.command,
+                cleanup.codex_home.as_deref(),
+                &cleanup.batch,
+            )))?;
+            if args.review_source {
+                cleanup.batch.checkpoint = false;
+            }
+            let reviewed = caption_agent::review_transcript(runtime, &cleanup, &cues, context)?;
+            project.source_pre_reviewed = false;
+            (reviewed, execution)
+        };
         check_cues(
             &reviewed.cues,
             project.duration_seconds,
             &config.transcribe.cues,
             "source",
         )?;
-        project.source = Some(save_stage(path, "source", &input_hash, reviewed)?);
+        let same_evidence = previous
+            .as_ref()
+            .map(|before| review_settings::same_evidence(before, &reviewed.report))
+            .transpose()?
+            .unwrap_or(false);
+        let next = save_stage(
+            path,
+            "source",
+            &input_hash,
+            reviewed,
+            &source_settings,
+            execution,
+        )?;
+        if same_evidence
+            && let (Some(previous), Some(target)) = (&project.source, &mut project.target)
+            && target.source_report_sha256.as_ref() == Some(&previous.report_sha256)
+        {
+            // Preserve the existing translation (including manual edits) when
+            // only request timings/cache metrics differ. Its source SRT hash
+            // must still match separately before the target can be reused.
+            target.source_report_sha256 = Some(next.report_sha256.clone());
+        }
+        project.source = Some(next);
         project.acceptance = None;
         save_project(path, &project)?;
     }
     let source_stage = project.source.as_ref().expect("source checkpoint");
     let source_path = captions_path(path, source_stage, "source")?;
-    let source_hash = file_sha256(&source_path)?;
-    let source_cues = parse_srt_file(&source_path)?;
+    let (source_cues, source_hash) = reviewed_input(&source_path)?;
     check_cues(
         &source_cues,
         project.duration_seconds,
         &config.transcribe.cues,
         "source",
     )?;
+    let target_settings = StageSettings::target(&project, &config)?;
     if let Some(language) = &project.target_language
-        && (retranslate
+        && (args.retranslate
+            || target_settings.stale(project.target.as_ref())?
             || project
                 .target
                 .as_ref()
-                .is_none_or(|stage| stage.input_sha256 != source_hash))
+                .is_none_or(|stage| !target_is_current(stage, source_stage, &source_hash)))
     {
         eprintln!("workflow_stage = translate_and_review");
-        let reviewed = caption_agent::translate_cues(
-            &config.runtime.home,
-            &config.translate,
-            language,
-            &source_cues,
-            &project.context,
-        )?;
+        let runtime = require_trusted_runtime(&config, local, explicit_config)?;
+        let mut translate = review_settings::trusted_target(&config, local, explicit_config)?;
+        let execution = authority(Some((
+            runtime,
+            &translate.command,
+            translate.codex_home.as_deref(),
+            &translate.batch,
+        )))?;
+        if args.retranslate {
+            translate.batch.checkpoint = false;
+        }
+        let raw = parse_srt_file(&path.join(RAW))?;
+        let source_report = stage_report(path, source_stage, "source")?;
+        let previous = project
+            .target
+            .as_ref()
+            .map(|target| stage_report(path, target, "target"))
+            .transpose()?;
+        let mut context = ReviewContext::new(&target_settings.context, &raw);
+        context.include_original_wording(&source_report);
+        let mut prior = Vec::new();
+        if let Some(report) = &previous {
+            context.include_original_wording(report);
+            prior.extend(report.persistent_issues().cloned());
+        }
+        context.prior_issues = &prior;
+        let mut source_issues: Vec<_> = source_report.persistent_issues().cloned().collect();
+        source_issues.extend(context.source_fact_issues(&source_cues));
+        project
+            .raw_coverage_gaps
+            .reanchor(&mut source_issues, &source_cues);
+        context.source_issues = &source_issues;
+        let reviewed =
+            caption_agent::translate_cues(runtime, &translate, language, &source_cues, context)?;
         ensure_alignment(&source_cues, &reviewed.cues)?;
         check_cues(
             &reviewed.cues,
@@ -303,7 +629,16 @@ fn resume_project(path: &Path, review_source: bool, retranslate: bool) -> Result
             "target",
         )?;
         // Every refresh gets a new directory. Older translations and user edits stay intact.
-        project.target = Some(save_stage(path, "target", &source_hash, reviewed)?);
+        let mut target = save_stage(
+            path,
+            "target",
+            &source_hash,
+            reviewed,
+            &target_settings,
+            execution,
+        )?;
+        target.source_report_sha256 = Some(source_stage.report_sha256.clone());
+        project.target = Some(target);
         project.acceptance = None;
         save_project(path, &project)?;
     }
@@ -314,7 +649,8 @@ fn resume_project(path: &Path, review_source: bool, retranslate: bool) -> Result
 
 pub fn status(path: &Path) -> Result<WorkflowStatus> {
     let path = project_path(path)?;
-    let project = load_project(&path)?;
+    let mut project = load_project(&path)?;
+    publication::recover(&path, &mut project)?;
     verify_media(&project)?;
     status_for(&path, &project)
 }
@@ -344,6 +680,7 @@ pub fn accept(path: &Path, note: &str) -> Result<WorkflowStatus> {
         reviewed_at_unix_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         note: note.trim().to_owned(),
         issues_acknowledged: current.issues.len(),
+        issues_sha256: Some(issues_sha256(&current.issues)?),
         manually_edited_source: current.manually_edited_source,
         manually_edited_selected: current.manually_edited_selected,
         fingerprint,
@@ -357,22 +694,19 @@ pub fn accept(path: &Path, note: &str) -> Result<WorkflowStatus> {
 pub fn render(args: WorkflowRenderArgs) -> Result<WorkflowStatus> {
     let path = project_path(&args.project)?;
     let _lock = lock_project(&path)?;
-    let mut project = load_project(&path)?;
+    let (mut project, recovered) = publication::load_for_update(&path)?;
     verify_media(&project)?;
     let current = status_for(&path, &project)?;
     if !matches!(current.state.as_str(), "accepted" | "rendered") {
         bail!("workflow is {}; {}", current.state, current.next_action);
     }
-    let expected = project
-        .acceptance
-        .as_ref()
-        .context("captions have not been accepted")?
+    let expected = current
         .fingerprint
-        .clone();
+        .clone()
+        .context("captions have not been accepted")?;
     if fingerprint(&path, &project)? != expected {
         bail!("captions or watermark changed after acceptance; review and accept them again");
     }
-    let selected = current.selected_subtitles.context("no selected captions")?;
     let output = args.output.unwrap_or_else(|| path.join("final.mp4"));
     ensure_parent_dir(&output)?;
     let output = fs::canonicalize(parent_dir(&output))?.join(
@@ -380,14 +714,26 @@ pub fn render(args: WorkflowRenderArgs) -> Result<WorkflowStatus> {
             .file_name()
             .context("output must name a video file")?,
     );
+    if recovered.is_some_and(|pending| {
+        pending.record.output == output
+            && pending.record.fingerprint.matches_current(&expected)
+            && pending.font == args.font
+            && pending.size == args.size
+    }) {
+        write_review(&path, &project, &current)?;
+        return Ok(current);
+    }
     if fs::symlink_metadata(&output).is_ok() {
         bail!(
             "output already exists; choose a new --output path: {}",
             output.display()
         );
     }
+    let selected = current.selected_subtitles.context("no selected captions")?;
     let config = project_config(&path)?;
-    let style = burnin::configured_style(&config, args.font, args.size);
+    let local = local_execution_config(&path, args.config_path.as_deref())?;
+    let runtime = require_trusted_runtime(&config, &local, args.config_path.is_some())?;
+    let style = burnin::configured_style(&config, args.font.clone(), args.size);
     let preset = if project.watermark.is_some() {
         Some(watermark_presets::load_snapshot(&path.join("watermark"))?)
     } else {
@@ -416,9 +762,17 @@ pub fn render(args: WorkflowRenderArgs) -> Result<WorkflowStatus> {
         "candidate.{}",
         output.extension().and_then(|s| s.to_str()).unwrap_or("mp4")
     ));
+    let mut create = OpenOptions::new();
+    create.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        create.mode(0o600);
+    }
+    drop(create.open(&candidate)?);
     eprintln!("workflow_stage = render");
     let renderer = burn_in_subtitles_with_watermark(
-        &config.runtime.home,
+        runtime,
         &project.media,
         &frozen_subs,
         &candidate,
@@ -426,7 +780,7 @@ pub fn render(args: WorkflowRenderArgs) -> Result<WorkflowStatus> {
         preset.as_ref().map(|saved| (&saved.source, &saved.style)),
     )?;
     eprintln!("workflow_stage = verify_video");
-    let verification = verify_rendered_video(&project.media, &candidate, &config.runtime.home)?;
+    let verification = verify_rendered_video(&project.media, &candidate, runtime)?;
     verify_media(&project)?;
     if fingerprint(&path, &project)? != expected {
         bail!("captions or watermark changed during rendering; review and accept them again");
@@ -434,28 +788,70 @@ pub fn render(args: WorkflowRenderArgs) -> Result<WorkflowStatus> {
     let hash = file_sha256(&candidate)?;
     let directory = reserve_revision(&path, "render")?;
     let evidence = serde_json::json!({
-        "format_version": FORMAT_VERSION, "output": output, "sha256": hash,
+        "format_version": 1, "output": output, "sha256": hash,
+        "verified_candidate_if_publication_interrupted": candidate,
         "captions": selected, "review": project.acceptance,
         "renderer": renderer.renderer, "renderer_reasons": renderer.reasons,
         "font": style.font_label(), "size": style.size,
         "verification": verification,
         "visual_review": "Inspect the rendered video for caption placement, clipping and watermark appearance. Decode and stream checks do not establish visual or linguistic correctness."
     });
-    atomic_write(
-        &path.join(&directory).join("verification.json"),
-        serde_json::to_vec_pretty(&evidence)?,
-    )?;
-    // Hard-linking a completed sibling file publishes atomically and never clobbers
-    // another writer's output. Both paths are on the destination filesystem.
-    fs::hard_link(&candidate, &output)
-        .with_context(|| format!("could not publish new output {}", output.display()))?;
-    project.renders.push(RenderRecord {
-        output,
-        sha256: hash,
+    let verification_path = path.join(&directory).join("verification.json");
+    let evidence = serde_json::to_vec_pretty(&evidence)?;
+    atomic_write(&verification_path, &evidence)?;
+    let record = RenderRecord {
+        output: output.clone(),
+        sha256: hash.clone(),
         verification: format!("{directory}/verification.json"),
         fingerprint: expected,
+    };
+    project.pending_render = Some(publication::PendingRender {
+        record: record.clone(),
+        verification_sha256: crate::runtime::sha256_bytes(&evidence),
+        font: args.font,
+        size: args.size,
     });
-    save_project(&path, &project)?;
+    // A published video must always have a durable intent and verification record.
+    File::open(&candidate)?.sync_all()?;
+    File::open(&verification_path)?.sync_all()?;
+    sync_directory(parent_dir(&verification_path))?;
+    publication::save_durably(&path, &project)?;
+    match publish_new_file(&candidate, &output) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            eprintln!("workflow_stage = copy_verified_video");
+            let copied = (|| -> std::io::Result<()> {
+                // Only the completed candidate is needed for recovery. Persist
+                // it and its evidence before creating a possibly partial output.
+                fs::remove_file(&frozen_subs)?;
+                if preset.is_some() {
+                    fs::remove_dir_all(temporary.path().join("watermark"))?;
+                }
+                sync_directory(temporary.path())?;
+                sync_directory(parent_dir(&output))?;
+                copy_verified_video(&candidate, &output, &hash)
+            })();
+            if let Err(error) = copied {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(error)
+                        .with_context(|| format!("output already exists: {}", output.display()));
+                }
+                temporary.keep();
+                return Err(error).with_context(|| format!(
+                    "could not finish copying to {}; inspect that destination before using it. The complete verified video is retained at {} (SHA-256 {})",
+                    output.display(), candidate.display(), hash
+                ));
+            }
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("could not publish new output {}", output.display()));
+        }
+    }
+    sync_directory(parent_dir(&output))?;
+    project.renders.push(record);
+    project.pending_render = None;
+    publication::save_durably(&path, &project)?;
     let status = status_for(&path, &project)?;
     write_review(&path, &project, &status)?;
     Ok(status)
@@ -474,21 +870,58 @@ fn status_for(path: &Path, project: &Project) -> Result<WorkflowStatus> {
         selected_subtitles: None,
         review_file: path.join("review.md"),
         issues: Vec::new(),
+        coverage_gaps: project.raw_coverage_gaps.clone(),
         manually_edited_source: false,
         manually_edited_selected: false,
         next_action: "Run `lilaccaps workflow resume <project>`.".to_owned(),
         last_output: project.renders.last().map(|item| item.output.clone()),
     };
     let Some(source) = &project.source else {
-        if project.raw_sha256.is_some() {
+        if project.raw_source == Some(RawSource::NoSpeech) {
+            status.state = "no_speech".to_owned();
+            status.next_action = "No speech was detected. Supply captions with `lilaccaps workflow resume <project> --subs <file>` or explicitly retry with `--transcribe`.".to_owned();
+        } else if project.raw_source == Some(RawSource::CoverageReviewRequired) {
+            status.state = "coverage_review_required".to_owned();
+            status.next_action = "Listen to the indicated intervals for possible missed speech. Import checked captions with `lilaccaps workflow resume <project> --subs <file>` or explicitly retry ASR with `--transcribe`.".to_owned();
+        } else if project.raw_source.is_none()
+            && project.raw_sha256.is_none()
+            && !path.join(RAW).try_exists()?
+        {
+            status.state = "input_required".to_owned();
+            status.next_action = LEGACY_INPUT_RECOVERY.to_owned();
+        } else if project.raw_sha256.is_some() {
             status.state = "source_review_pending".to_owned();
+            status.issues.extend(
+                project
+                    .raw_review_issues
+                    .iter()
+                    .filter(|issue| issue.kind == "coverage_gap")
+                    .cloned()
+                    .map(|issue| WorkflowIssue::from_review("raw", issue)),
+            );
         }
         return Ok(status);
     };
     let source_path = captions_path(path, source, "source")?;
-    let source_hash = file_sha256(&source_path)?;
-    let source_cues = parse_srt_file(&source_path)?;
-    status.issues.extend(stage_issues(path, source, "source")?);
+    let (source_cues, source_hash) = reviewed_input(&source_path)?;
+    let source_report = stage_report(path, source, "source")?;
+    let raw = if project.raw_sha256.is_some() {
+        parse_srt_file(&path.join(RAW))?
+    } else {
+        Vec::new()
+    };
+    let mut evidence = ReviewContext::new("", &raw);
+    evidence.include_original_wording(&source_report);
+    let mut source_issues: Vec<_> = source_report.persistent_issues().cloned().collect();
+    source_issues.extend(evidence.source_fact_issues(&source_cues));
+    project
+        .raw_coverage_gaps
+        .reanchor(&mut source_issues, &source_cues);
+    status.issues.extend(
+        source_issues
+            .into_iter()
+            .map(|issue| WorkflowIssue::from_review("source", issue)),
+    );
     status.issues.extend(check_cues(
         &source_cues,
         project.duration_seconds,
@@ -497,47 +930,73 @@ fn status_for(path: &Path, project: &Project) -> Result<WorkflowStatus> {
     )?);
     status.manually_edited_source = source.generated_sha256 != source_hash;
     status.source_subtitles = Some(source_path.clone());
-    if project.target_language.is_some() {
+    if StageSettings::source(project, &config)?.stale(Some(source))? {
+        status.state = "source_review_stale".into();
+        status.next_action = "Source-review settings or context changed. Run `lilaccaps workflow resume <project>` for a new revision.".into();
+        return Ok(status);
+    }
+    let selected_hash;
+    if let Some(language) = &project.target_language {
         let Some(target) = &project.target else {
             status.state = "translation_pending".to_owned();
             return Ok(status);
         };
-        if target.input_sha256 != source_hash {
+        if !target_is_current(target, source, &source_hash)
+            || StageSettings::target(project, &config)?.stale(Some(target))?
+        {
             status.state = "translation_stale".to_owned();
-            status.next_action = "Source captions changed. Run `lilaccaps workflow resume <project>` to create a new translation revision.".to_owned();
+            status.next_action = "Source captions, translation settings or context changed. Run `lilaccaps workflow resume <project>` to create a new translation revision.".to_owned();
             return Ok(status);
         }
         let target_path = captions_path(path, target, "target")?;
-        let target_cues = parse_srt_file(&target_path)?;
+        let (target_cues, target_hash) = reviewed_input(&target_path)?;
         ensure_alignment(&source_cues, &target_cues)?;
-        status.issues.extend(stage_issues(path, target, "target")?);
+        let report = stage_report(path, target, "target")?;
+        // Repeat deterministic checks against the editable files, including during
+        // acceptance. Agent-reported uncertainty remains part of the revision.
+        let mut issues = report.persistent_issues().cloned().collect();
+        caption_agent::append_translation_checks(&mut issues, &source_cues, &target_cues, language);
+        status.issues.extend(
+            issues
+                .into_iter()
+                .map(|issue| WorkflowIssue::from_review("target", issue)),
+        );
         status.issues.extend(check_cues(
             &target_cues,
             project.duration_seconds,
             &config.transcribe.cues,
             "target",
         )?);
-        status.manually_edited_selected = target.generated_sha256 != file_sha256(&target_path)?;
+        status.manually_edited_selected = target.generated_sha256 != target_hash;
+        selected_hash = target_hash;
         status.selected_subtitles = Some(target_path);
     } else {
         status.manually_edited_selected = status.manually_edited_source;
+        selected_hash = source_hash.clone();
         status.selected_subtitles = Some(source_path);
     }
     status.state = "review_required".to_owned();
-    status.next_action = "Review the SRT and review.md, resolve or acknowledge the issues, then run `lilaccaps workflow accept <project> --note <review-note>`.".to_owned();
+    status.next_action = "Review the SRT and review.md. After edits, read current findings with `lilaccaps workflow status <project> --json`. Resolve or acknowledge the issues, then run `lilaccaps workflow accept <project> --note <review-note>`.".to_owned();
     let current = fingerprint(path, project)?;
+    if current.source_sha256 != source_hash || current.selected_sha256 != selected_hash {
+        bail!("caption files changed during review; check the current files again");
+    }
     status.fingerprint = Some(current.clone());
-    if project
-        .acceptance
-        .as_ref()
-        .is_some_and(|review| review.fingerprint == current)
+    let issues_digest = issues_sha256(&status.issues)?;
+    if let Some(review) = &project.acceptance
+        && review.fingerprint.matches_current(&current)
+        && review.issues_acknowledged == status.issues.len()
+        && review
+            .issues_sha256
+            .as_ref()
+            .is_none_or(|digest| *digest == issues_digest)
     {
         status.state = "accepted".to_owned();
         status.next_action =
             "Run `lilaccaps workflow render <project>`; font and size can be set for this render."
                 .to_owned();
         if project.renders.last().is_some_and(|item| {
-            item.fingerprint == current
+            item.fingerprint.matches_current(&current)
                 && file_sha256(&item.output).is_ok_and(|hash| hash == item.sha256)
         }) {
             status.state = "rendered".to_owned();
@@ -546,6 +1005,19 @@ fn status_for(path: &Path, project: &Project) -> Result<WorkflowStatus> {
         }
     }
     Ok(status)
+}
+
+fn reviewed_input(path: &Path) -> Result<(Vec<SrtCue>, String)> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("cannot read captions {}", path.display()))?;
+    Ok((
+        crate::subtitles::parse_srt(&raw)?,
+        crate::runtime::sha256_bytes(raw.as_bytes()),
+    ))
+}
+
+fn issues_sha256(issues: &[WorkflowIssue]) -> Result<String> {
+    Ok(crate::runtime::sha256_bytes(&serde_json::to_vec(issues)?))
 }
 
 fn check_cues(
@@ -640,6 +1112,8 @@ fn save_stage(
     kind: &str,
     input_hash: &str,
     reviewed: ReviewedCaptions,
+    settings: &StageSettings,
+    authority: String,
 ) -> Result<Stage> {
     let directory = reserve_revision(path, kind)?;
     let dir = path.join(&directory);
@@ -651,8 +1125,11 @@ fn save_stage(
     Ok(Stage {
         directory,
         input_sha256: input_hash.to_owned(),
+        source_report_sha256: None,
         generated_sha256: file_sha256(&dir.join("captions.srt"))?,
         report_sha256: file_sha256(&dir.join("review.json"))?,
+        settings_sha256: Some(settings.digest(&authority)?),
+        authority_sha256: Some(authority),
     })
 }
 
@@ -691,24 +1168,33 @@ fn captions_path(path: &Path, stage: &Stage, kind: &str) -> Result<PathBuf> {
     Ok(result)
 }
 
-fn stage_issues(path: &Path, stage: &Stage, kind: &str) -> Result<Vec<WorkflowIssue>> {
-    let report_path = stage_directory(path, stage, kind)?.join("review.json");
-    regular_file(&report_path)?;
-    if file_sha256(&report_path)? != stage.report_sha256 {
-        bail!("saved {kind} agent report changed; edit captions instead of the review evidence");
-    }
-    let report: ReviewReport =
-        serde_json::from_str(&read_text_bounded(&report_path, 16 * 1024 * 1024)?)?;
-    Ok(report
-        .issues
-        .into_iter()
-        .map(|issue| WorkflowIssue {
-            stage: kind.to_owned(),
+fn target_is_current(target: &Stage, source: &Stage, source_hash: &str) -> bool {
+    target.input_sha256 == source_hash
+        && target
+            .source_report_sha256
+            .as_ref()
+            .is_none_or(|hash| *hash == source.report_sha256)
+}
+
+impl WorkflowIssue {
+    fn from_review(stage: &str, issue: ReviewIssue) -> Self {
+        Self {
+            stage: stage.to_owned(),
             cue_id: issue.cue_id,
             kind: issue.kind,
             message: issue.message,
-        })
-        .collect())
+        }
+    }
+}
+
+fn stage_report(path: &Path, stage: &Stage, kind: &str) -> Result<ReviewReport> {
+    let report_path = stage_directory(path, stage, kind)?.join("review.json");
+    regular_file(&report_path)?;
+    let raw = read_text_bounded(&report_path, 16 * 1024 * 1024)?;
+    if crate::runtime::sha256_bytes(raw.as_bytes()) != stage.report_sha256 {
+        bail!("saved {kind} agent report changed; edit captions instead of the review evidence");
+    }
+    Ok(serde_json::from_str(&raw)?)
 }
 
 fn fingerprint(path: &Path, project: &Project) -> Result<ReviewFingerprint> {
@@ -716,15 +1202,15 @@ fn fingerprint(path: &Path, project: &Project) -> Result<ReviewFingerprint> {
         .source
         .as_ref()
         .context("source review is not ready")?;
-    stage_issues(path, source, "source")?;
+    stage_report(path, source, "source")?;
     let source_hash = file_sha256(&captions_path(path, source, "source")?)?;
     let (selected_sha256, target_report_sha256) = if project.target_language.is_some() {
         let target = project
             .target
             .as_ref()
             .context("translation is not ready")?;
-        stage_issues(path, target, "target")?;
-        if target.input_sha256 != source_hash {
+        stage_report(path, target, "target")?;
+        if !target_is_current(target, source, &source_hash) {
             bail!("translation needs refreshing after source edits");
         }
         (
@@ -739,6 +1225,9 @@ fn fingerprint(path: &Path, project: &Project) -> Result<ReviewFingerprint> {
         selected_sha256,
         source_report_sha256: source.report_sha256.clone(),
         target_report_sha256,
+        qa_policy_sha256: Some(crate::runtime::sha256_bytes(&serde_json::to_vec(
+            &project_config(path)?.transcribe.cues,
+        )?)),
         watermark_sha256: if project.watermark.is_some() {
             watermark_presets::load_snapshot(&path.join("watermark"))?;
             Some(directory_sha256(&path.join("watermark"))?)
@@ -753,6 +1242,9 @@ fn project_path(path: &Path) -> Result<PathBuf> {
         .with_context(|| format!("cannot open project {}", path.display()))?;
     if !result.is_dir() {
         bail!("project must be a directory");
+    }
+    if !result.join(MANIFEST).try_exists()? {
+        initialisation::check_initial_recovery(&result)?;
     }
     Ok(result)
 }
@@ -790,12 +1282,50 @@ fn lock_project(path: &Path) -> Result<File> {
 fn load_project(path: &Path) -> Result<Project> {
     let file = path.join(MANIFEST);
     regular_file(&file)?;
-    let project: Project = serde_json::from_str(&read_text_bounded(&file, 16 * 1024 * 1024)?)?;
-    if project.format_version != FORMAT_VERSION {
+    let project: Project = match serde_json::from_str(&read_text_bounded(&file, 16 * 1024 * 1024)?)
+    {
+        Ok(project) => project,
+        Err(error) => {
+            initialisation::check_initial_recovery(path)?;
+            return Err(error.into());
+        }
+    };
+    if !matches!(project.format_version, 1 | 2 | FORMAT_VERSION) {
         bail!(
             "unsupported caption project version {}",
             project.format_version
         );
+    }
+    if project.format_version >= 2
+        && (project.raw_source.is_none()
+            || (project.raw_source == Some(RawSource::Imported) && project.raw_sha256.is_none()))
+    {
+        bail!("project is missing its raw input provenance or imported checkpoint");
+    }
+    if matches!(
+        project.raw_source,
+        Some(RawSource::NoSpeech | RawSource::CoverageReviewRequired)
+    ) && (project.raw_sha256.is_some()
+        || project.pending_raw_sha256.is_some()
+        || project.source.is_some()
+        || project.target.is_some())
+    {
+        bail!("a zero-cue project cannot contain an active caption checkpoint");
+    }
+    if project.source_pre_reviewed
+        && project
+            .raw_source
+            .is_some_and(|source| source != RawSource::Imported)
+    {
+        bail!("pre-reviewed source must be an imported SRT");
+    }
+    if !project.raw_coverage_gaps.valid()
+        || (project.raw_source == Some(RawSource::CoverageReviewRequired)
+            && project.raw_coverage_gaps.is_empty())
+        || (project.raw_source == Some(RawSource::NoSpeech)
+            && !project.raw_coverage_gaps.is_empty())
+    {
+        bail!("invalid ASR coverage evidence in project");
     }
     if !project.media.is_absolute()
         || !project.duration_seconds.is_finite()
@@ -808,6 +1338,42 @@ fn load_project(path: &Path) -> Result<Project> {
 
 fn save_project(path: &Path, project: &Project) -> Result<()> {
     atomic_write(&path.join(MANIFEST), serde_json::to_vec_pretty(project)?)
+}
+
+const LEGACY_INPUT_RECOVERY: &str = "This legacy project has no raw captions or record of its input source. Use `workflow resume <project> --subs <original.srt>` to import captions or `--transcribe` to start ASR.";
+
+fn local_execution_config(project: &Path, config_path: Option<&Path>) -> Result<LoadedConfig> {
+    let local = load_config(config_path.map(Path::to_path_buf))?;
+    let path = &local.paths.config_path;
+    if path.try_exists()?
+        && (path.canonicalize()?.starts_with(project)
+            || crate::runtime::paths_refer_to_same_file(path, &project.join(CONFIG))?)
+    {
+        bail!("--config-path must name a trusted local configuration outside the caption project");
+    }
+    Ok(local)
+}
+
+fn require_matching_setting(explicit_config: bool, matches: bool, field: &str) -> Result<()> {
+    if !explicit_config && !matches {
+        bail!(
+            "the project {field} differs from your local configuration. Pass --config-path <trusted-local-config> to use its settings for this invocation"
+        );
+    }
+    Ok(())
+}
+
+fn require_trusted_runtime<'a>(
+    config: &Config,
+    local: &'a LoadedConfig,
+    explicit_config: bool,
+) -> Result<&'a Path> {
+    require_matching_setting(
+        explicit_config,
+        config.runtime.home == local.paths.runtime_home,
+        "runtime.home",
+    )?;
+    Ok(&local.paths.runtime_home)
 }
 
 fn project_config(path: &Path) -> Result<Config> {
@@ -845,26 +1411,8 @@ fn read_text_bounded(path: &Path, limit: u64) -> Result<String> {
     Ok(value)
 }
 
-pub(crate) fn file_sha256(path: &Path) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let size = file.read(&mut buffer)?;
-        if size == 0 {
-            break;
-        }
-        hash.update(&buffer[..size]);
-    }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
 fn directory_sha256(path: &Path) -> Result<String> {
-    let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+    let mut entries = watermark_presets::data_entries(path)?;
     entries.sort_by_key(|entry| entry.file_name());
     let mut hash = Sha256::new();
     for entry in entries {
@@ -887,19 +1435,14 @@ fn directory_sha256(path: &Path) -> Result<String> {
             bail!("watermark snapshot contains a symlink or unsupported file");
         }
     }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(finish_sha256(hash))
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
     // Preserve the accepted definition verbatim: loading a preset may normalise
     // strings, so reserialising it here would change its fingerprint.
     fs::create_dir(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
+    for entry in watermark_presets::data_entries(source)? {
         let target = destination.join(entry.file_name());
         let kind = entry.file_type()?;
         if kind.is_dir() {
@@ -919,6 +1462,18 @@ fn write_review(path: &Path, project: &Project, status: &WorkflowStatus) -> Resu
         status.state,
         project.media.display()
     );
+    if matches!(
+        status.state.as_str(),
+        "no_speech" | "coverage_review_required"
+    ) {
+        for warning in status.coverage_gaps.warnings() {
+            text.push_str(&format!("- {warning}\n"));
+        }
+        text.push('\n');
+        text.push_str(&status.next_action);
+        text.push('\n');
+        return atomic_write(&path.join("review.md"), text);
+    }
     for (label, file) in [
         ("Raw transcript", &status.raw_subtitles),
         ("Reviewed source", &status.source_subtitles),
@@ -932,8 +1487,18 @@ fn write_review(path: &Path, project: &Project, status: &WorkflowStatus) -> Resu
             ));
         }
     }
-    text.push_str("\nThe agent used text and neighbouring cues. It did not listen to the audio. Check uncertain phrases against the recording, then review names, numbers, meaning, and reading speed. Each revision has a JSON report. Edit the selected SRT to make corrections. Source edits after translation require `workflow resume` to create a fresh target revision; previous files are kept.\n");
-    text.push_str(&format!("\nSource edited after its agent pass: **{}**. Selected captions edited after their agent pass: **{}**.\n", status.manually_edited_source, status.manually_edited_selected));
+    let source_label = if project.source_pre_reviewed {
+        text.push_str("\nThe supplied source SRT was marked as already reviewed. Its source revision records that choice and has zero source-agent passes.\n");
+        "Source edited after import"
+    } else {
+        text.push_str("\nThe source agent reviewed caption text and neighbouring cues.\n");
+        "Source edited after its agent pass"
+    };
+    text.push_str("Check uncertain phrases against the recording, then review names, numbers, meaning and reading speed. Each revision has a JSON report. Edit the selected SRT to make corrections and use `workflow status <project> --json` for current findings. After editing a translated source, run `workflow resume <project>` to create a new target revision. Previous files stay in the project.\n");
+    text.push_str(&format!(
+        "\n{source_label}: **{}**. Selected captions edited after generation or import: **{}**.\n",
+        status.manually_edited_source, status.manually_edited_selected
+    ));
     if let Some(name) = &project.watermark {
         text.push_str(&format!(
             "\nWatermark: `{name}` (a project copy with its own assets).\n"
@@ -1006,9 +1571,12 @@ mod tests {
     fn revision_paths_cannot_escape_project() {
         let stage = Stage {
             directory: "source-../../secret".into(),
+            source_report_sha256: None,
             input_sha256: String::new(),
             generated_sha256: String::new(),
             report_sha256: String::new(),
+            settings_sha256: None,
+            authority_sha256: None,
         };
         assert!(stage_directory(Path::new("/tmp"), &stage, "source").is_err());
     }

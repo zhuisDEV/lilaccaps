@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::caption_agent::review_transcript;
+use crate::caption_agent::{ReviewContext, ReviewIssue, review_transcript};
 use crate::config::TranscribeCleanupConfig;
 use crate::subtitles::{SrtCue, SubtitleCue};
 
@@ -13,7 +13,8 @@ pub fn clean_cues(
     language: &str,
     config: &TranscribeCleanupConfig,
     cues: &[SubtitleCue],
-) -> Result<Vec<SubtitleCue>> {
+    issues: &[ReviewIssue],
+) -> Result<(Vec<SubtitleCue>, Vec<ReviewIssue>)> {
     let source = cues
         .iter()
         .map(|cue| {
@@ -31,33 +32,27 @@ pub fn clean_cues(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let reviewed = review_transcript(
-        runtime_home,
-        config,
-        &source,
-        &format!("Transcript language: {language}"),
-    )?;
-    for issue in &reviewed.report.issues {
-        eprintln!(
-            "cleanup_review_issue = cue {}: {}: {}",
-            issue.cue_id, issue.kind, issue.message
-        );
-    }
-    Ok(cues
+    let glossary = format!("Transcript language: {language}");
+    let mut context = ReviewContext::new(&glossary, &source);
+    context.prior_issues = issues;
+    let reviewed = review_transcript(runtime_home, config, &source, context)?;
+    eprintln!("cleanup_review_issues = {}", reviewed.report.issues.len());
+    let cleaned = cues
         .iter()
         .zip(reviewed.cues)
         .map(|(source, reviewed)| SubtitleCue {
             text: reviewed.text,
             ..source.clone()
         })
-        .collect())
+        .collect();
+    Ok((cleaned, reviewed.report.issues))
 }
 
 pub(crate) fn is_wholesale_rewrite(source: &str, cleaned: &str) -> bool {
     let source = comparison_chars(source);
     let cleaned = comparison_chars(cleaned);
     let longest = source.len().max(cleaned.len());
-    longest >= 5 && edit_distance(&source, &cleaned) * 2 > longest
+    edit_distance(&source, &cleaned) > longest / 2
 }
 
 fn comparison_chars(text: &str) -> Vec<char> {
@@ -93,5 +88,8 @@ mod tests {
         assert!(!is_wholesale_rewrite("hello world", "Hello, world."));
         assert!(!is_wholesale_rewrite("今天天气很好", "今天天气真好。"));
         assert!(is_wholesale_rewrite("hello world", "完全不同内容"));
+        assert!(is_wholesale_rewrite("yes", "no"));
+        assert!(is_wholesale_rewrite("是", "否"));
+        assert!(!is_wholesale_rewrite("no", "No!"));
     }
 }

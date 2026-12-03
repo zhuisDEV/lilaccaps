@@ -20,8 +20,8 @@ pub fn run(args: StatusArgs) -> Result<()> {
         };
     let install_path = install_binary_path()?;
     let current_exe = current_executable()?;
-    let runtime_health = detect_runtime_health(&loaded.paths, &loaded.config);
     let doctor_report = collect_doctor_report_for_config(&loaded.config);
+    let runtime_health = detect_runtime_health(&loaded.paths, &loaded.config, &doctor_report);
     let detected_skill = detect_skill_path(&loaded.config.agent);
     let model_path = resolved_model_path(&loaded.paths, &loaded.config)?;
     let detected_skill_string = detected_skill
@@ -66,7 +66,17 @@ pub fn run(args: StatusArgs) -> Result<()> {
             "uv_available": runtime_health.uv_available,
             "codex_available": runtime_health.codex_available,
             "transcription_engine_ready": runtime_health.transcription_engine_ready,
+            "cleanup_enabled": runtime_health.cleanup_enabled,
             "cleanup_ready": runtime_health.cleanup_ready,
+            "source_review_ready": runtime_health.source_review_ready,
+            "translation_ready": runtime_health.translation_ready,
+            "render_ready": runtime_health.render_ready,
+            "translated_workflow_ready": runtime_health.translated_workflow_ready,
+            "caption_model_access_verified": false,
+            "source_review_command": loaded.config.transcribe.cleanup.command,
+            "source_review_codex_home": loaded.config.transcribe.cleanup.codex_home,
+            "translation_command": loaded.config.translate.command,
+            "translation_codex_home": loaded.config.translate.codex_home,
             "build_ready": runtime_health.build_ready,
             "fallback_renderer_ready": runtime_health.fallback_renderer_ready,
             "can_fix_with_brew": doctor_report.can_fix_with_brew,
@@ -116,7 +126,45 @@ pub fn run(args: StatusArgs) -> Result<()> {
         "transcription_engine_ready = {}",
         runtime_health.transcription_engine_ready
     );
+    println!("cleanup_enabled = {}", runtime_health.cleanup_enabled);
     println!("cleanup_ready = {}", runtime_health.cleanup_ready);
+    println!(
+        "source_review_ready = {}",
+        runtime_health.source_review_ready
+    );
+    println!("translation_ready = {}", runtime_health.translation_ready);
+    println!("render_ready = {}", runtime_health.render_ready);
+    println!(
+        "translated_workflow_ready = {}",
+        runtime_health.translated_workflow_ready
+    );
+    println!("caption_model_access_verified = false");
+    println!(
+        "source_review.command = {}",
+        loaded.config.transcribe.cleanup.command
+    );
+    println!(
+        "source_review.codex_home = {}",
+        loaded
+            .config
+            .transcribe
+            .cleanup
+            .codex_home
+            .as_deref()
+            .map(|home| home.display().to_string())
+            .unwrap_or_else(|| "inherited/default".to_string())
+    );
+    println!("translation.command = {}", loaded.config.translate.command);
+    println!(
+        "translation.codex_home = {}",
+        loaded
+            .config
+            .translate
+            .codex_home
+            .as_deref()
+            .map(|home| home.display().to_string())
+            .unwrap_or_else(|| "inherited/default".to_string())
+    );
     println!("build_ready = {}", runtime_health.build_ready);
     println!(
         "fallback_renderer_ready = {}",

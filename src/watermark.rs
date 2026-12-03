@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::media::magick_text::{literal_text_args, render_magick_text};
 use crate::media::{ensure_ffmpeg_available, escape_filter_option, ffmpeg_supports_filter};
 use crate::runtime::{MAGICK_DEPENDENCY, ScopedTempPath, ensure_dependency, parent_dir};
 
@@ -280,7 +280,7 @@ pub fn text_filter(text: &str, style: &WatermarkStyle) -> String {
         format!("y={y}"),
         format!("fontsize={font_size}"),
         format!("fontcolor={colour}@{:.3}", style.opacity),
-        format!("shadowcolor=black@{:.3}", (style.opacity + 0.25).min(1.0)),
+        format!("shadowcolor=black@{:.3}", style.opacity),
         "shadowx=2".to_string(),
         "shadowy=2".to_string(),
     ];
@@ -346,14 +346,6 @@ pub(crate) fn render_text_watermark_image(
 ) -> Result<()> {
     ensure_dependency(MAGICK_DEPENDENCY)?;
 
-    let text_file = ScopedTempPath::file(parent_dir(output), "watermark-text", Some("txt"));
-    fs::write(text_file.path(), text).with_context(|| {
-        format!(
-            "failed to write temporary watermark text {}",
-            text_file.path().display()
-        )
-    })?;
-    let text_source = format!("label:@{}", text_file.path().display());
     let output_target = format!("PNG32:{}", output.display());
     let mut resolved_style = style.clone();
     resolved_style.font = Some(
@@ -361,16 +353,16 @@ pub(crate) fn render_text_watermark_image(
             .to_string_lossy()
             .into_owned(),
     );
-    let status = Command::new("magick")
-        .args(text_watermark_image_args(&text_source, &resolved_style))
-        .arg(output_target)
-        .status()
-        .with_context(|| {
-            format!(
-                "failed to start ImageMagick text watermark render for {}",
-                output.display()
-            )
-        })?;
+    let status = render_magick_text(
+        text_watermark_image_args(text, &resolved_style),
+        &output_target,
+    )
+    .with_context(|| {
+        format!(
+            "failed to start ImageMagick text watermark render for {}",
+            output.display()
+        )
+    })?;
 
     if !status.success() {
         bail!("ImageMagick failed while rendering text watermark");
@@ -412,7 +404,7 @@ pub(crate) fn convert_image_watermark(
     Ok(())
 }
 
-fn text_watermark_image_args(text_source: &str, style: &WatermarkStyle) -> Vec<String> {
+fn text_watermark_image_args(text: &str, style: &WatermarkStyle) -> Vec<String> {
     let font_size = if style.size == 0 { 32 } else { style.size };
     let fill_colour = match style.colour.trim() {
         "" => "white",
@@ -437,19 +429,11 @@ fn text_watermark_image_args(text_source: &str, style: &WatermarkStyle) -> Vec<S
             outline_colour,
             Some(style.outline_width),
             font_size,
-            text_source,
+            text,
         );
         args.push(")".to_string());
         args.push("(".to_string());
-        append_label_layer_args(
-            &mut args,
-            &font,
-            fill_colour,
-            "none",
-            None,
-            font_size,
-            text_source,
-        );
+        append_label_layer_args(&mut args, &font, fill_colour, "none", None, font_size, text);
         args.push(")".to_string());
         args.push("-background".to_string());
         args.push("none".to_string());
@@ -458,15 +442,7 @@ fn text_watermark_image_args(text_source: &str, style: &WatermarkStyle) -> Vec<S
         args.push("+repage".to_string());
         args.push(")".to_string());
     } else {
-        append_label_layer_args(
-            &mut args,
-            &font,
-            fill_colour,
-            "none",
-            None,
-            font_size,
-            text_source,
-        );
+        append_label_layer_args(&mut args, &font, fill_colour, "none", None, font_size, text);
     }
 
     args.push("-bordercolor".to_string());
@@ -483,7 +459,7 @@ fn append_label_layer_args(
     stroke_colour: &str,
     stroke_width: Option<u32>,
     font_size: u32,
-    text_source: &str,
+    text: &str,
 ) {
     args.push("-background".to_string());
     args.push("none".to_string());
@@ -501,7 +477,7 @@ fn append_label_layer_args(
 
     args.push("-pointsize".to_string());
     args.push(font_size.to_string());
-    args.push(text_source.to_string());
+    args.extend(literal_text_args("label", text));
 }
 
 pub fn resolve_watermark_font(requested: Option<&str>) -> Option<String> {
@@ -630,11 +606,14 @@ mod tests {
         style.colour = "#E19CFF".to_string();
         style.outline_width = 2;
 
-        let args = text_watermark_image_args("label:@/tmp/watermark.txt", &style);
+        let args = text_watermark_image_args("watermark content", &style);
 
         assert!(args.iter().any(|arg| arg == "-strokewidth"));
         assert!(args.iter().any(|arg| arg == "#E19CFF"));
-        assert!(args.iter().any(|arg| arg == "label:@/tmp/watermark.txt"));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "label:%[option:lilaccaps-text]")
+        );
         assert!(args.iter().any(|arg| arg == "-layers"));
     }
 }

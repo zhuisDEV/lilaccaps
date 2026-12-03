@@ -11,8 +11,8 @@ use crate::integration::{ensure_skill_file, write_bootstrap_markdown};
 use crate::model::ensure_model_downloaded;
 use crate::runtime::{
     ScopedTempPath, cargo_bin_dir, collect_doctor_report_for_config, current_executable,
-    ensure_cleanup_command, ensure_dir, ensure_runtime_marker, fix_dependencies_with_brew,
-    install_binary_path, models_dir, parent_dir, paths_refer_to_same_file, tmp_dir,
+    ensure_dir, ensure_runtime_marker, fix_dependencies_with_brew, install_binary_path, models_dir,
+    parent_dir, paths_refer_to_same_file, tmp_dir,
 };
 
 pub fn run(args: InstallArgs) -> Result<()> {
@@ -48,7 +48,7 @@ pub fn run(args: InstallArgs) -> Result<()> {
     }
 
     ensure_dir(&paths.runtime_home)?;
-    ensure_runtime_marker(&paths.runtime_home)?;
+    ensure_runtime_marker(&paths.runtime_home, &paths.config_path)?;
     ensure_dir(&models_dir(&paths.runtime_home))?;
     ensure_dir(&tmp_dir(&paths.runtime_home))?;
     ensure_dir(&cargo_bin_dir()?)?;
@@ -58,9 +58,6 @@ pub fn run(args: InstallArgs) -> Result<()> {
     let model_path = ensure_model_downloaded(&paths, &config)?;
     if config.transcribe.engine == TranscribeEngine::FasterWhisper {
         faster_whisper::check(&paths.runtime_home)?;
-    }
-    if config.transcribe.cleanup.enabled {
-        ensure_cleanup_command(&config.transcribe.cleanup.command)?;
     }
     let skill_path = ensure_skill_file(&config)?;
 

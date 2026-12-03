@@ -4,7 +4,7 @@ use crate::cli::TranscribeArgs;
 use crate::pipelines;
 
 pub fn run(args: TranscribeArgs) -> Result<()> {
-    let output = pipelines::transcribe::run(
+    let result = pipelines::transcribe::run(
         args.input,
         args.config_path,
         args.output,
@@ -12,7 +12,25 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
         args.engine,
         args.model,
         args.cleanup,
-    )?;
+    );
+    let output = match result {
+        Err(error) if error.is::<pipelines::transcribe::NoSpeech>() => {
+            println!("command = transcribe\nstatus = no_speech\ncue_count = 0");
+            return Ok(());
+        }
+        Err(error) if error.is::<pipelines::transcribe::CoverageGaps>() => {
+            let gaps = error.downcast::<pipelines::transcribe::CoverageGaps>()?;
+            println!(
+                "command = transcribe\nstatus = coverage_review_required\ncue_count = 0\ncoverage_gaps = {}",
+                gaps.total()
+            );
+            for warning in gaps.warnings() {
+                eprintln!("transcribe_qa_warning = {warning}");
+            }
+            return Err(gaps.into());
+        }
+        other => other?,
+    };
     println!("command = transcribe");
     println!("input = {}", output.input.display());
     println!("output = {}", output.output.display());

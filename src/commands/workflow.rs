@@ -5,10 +5,8 @@ use crate::workflow::{self, WorkflowStatus};
 
 pub fn run(args: WorkflowArgs) -> Result<()> {
     let status = match args.command {
-        WorkflowCommand::Start(args) => workflow::start(args)?,
-        WorkflowCommand::Resume(args) => {
-            workflow::resume(&args.project, args.review_source, args.retranslate)?
-        }
+        WorkflowCommand::Start(args) => workflow::start(*args)?,
+        WorkflowCommand::Resume(args) => workflow::resume(args)?,
         WorkflowCommand::Status(args) => {
             let status = workflow::status(&args.project)?;
             if args.json {
@@ -36,6 +34,12 @@ fn print_status(status: WorkflowStatus) {
     }
     println!("review = {}", status.review_file.display());
     println!("review_issues = {}", status.issues.len());
+    if !status.coverage_gaps.is_empty() {
+        println!("coverage_gaps = {}", status.coverage_gaps.total());
+        for warning in status.coverage_gaps.warnings() {
+            println!("coverage_gap = {warning}");
+        }
+    }
     if let Some(path) = status.last_output {
         println!("last_output = {}", path.display());
     }

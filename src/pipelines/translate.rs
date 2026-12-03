@@ -1,13 +1,15 @@
+mod publication;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use publication::Publication;
+
 use crate::caption_agent::{ReviewReport, translate_cues};
-use crate::config::load_config;
-use crate::runtime::{
-    ScopedTempPath, atomic_write, ensure_parent_dir, parent_dir, paths_refer_to_same_file,
-};
+use crate::config::{TranslateConfig, load_config};
+use crate::runtime::{ensure_parent_dir, file_sha256, paths_refer_to_same_file, sha256_bytes};
 use crate::subtitles::{parse_srt_file, write_srt_file};
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,7 @@ struct TranslationReview<'a> {
     schema_version: u32,
     input: &'a Path,
     output: &'a Path,
+    output_sha256: &'a str,
     targets: Vec<TargetReview>,
 }
 
@@ -74,11 +77,8 @@ pub fn run(
         bail!("translation review report must be a separate file from the input and output");
     }
     for destination in [&output, &review_report] {
-        if destination.exists() && !destination.is_file() {
-            bail!(
-                "translation destination is not a regular file: {}",
-                destination.display()
-            );
+        if paths_refer_to_same_file(destination, &loaded.paths.config_path)? {
+            bail!("translation destination must be different from the configuration file");
         }
     }
     ensure_parent_dir(&output).with_context(|| {
@@ -88,6 +88,33 @@ pub fn run(
         )
     })?;
 
+    let publication = Publication::open(&input, &output, &review_report)?;
+    let recovered = publication.recover()?;
+    let input_hash = file_sha256(&input)?;
+    let request_hash = request_hash(
+        &input,
+        &input_hash,
+        &targets,
+        append,
+        &loaded.config.translate,
+    )?;
+    let finish = |review_issues, status| TranslateOutput {
+        input: input.clone(),
+        output: output.clone(),
+        targets: targets.clone(),
+        append,
+        model: model.clone(),
+        verification_model: verification_model.clone(),
+        review_report: review_report.clone(),
+        review_issues,
+        status,
+    };
+    if let Some((prior_request, issues)) = recovered
+        && prior_request == request_hash
+    {
+        return Ok(finish(issues, "recovered"));
+    }
+    let before = publication.current_pair()?;
     let mut cues = parse_srt_file(&input)?;
     if cues.is_empty() {
         bail!("subtitle input contained no cues: {}", input.display());
@@ -125,10 +152,18 @@ pub fn run(
         .iter()
         .map(|result| result.report.issues.len())
         .sum();
+    if file_sha256(&input)? != input_hash {
+        bail!("subtitle input changed during translation; existing output was preserved");
+    }
+    let stage = publication.staging()?;
+    let staged_srt = Publication::srt_path(&stage);
+    write_srt_file(&staged_srt, &cues)?;
+    let output_sha256 = file_sha256(&staged_srt)?;
     let report = TranslationReview {
         schema_version: 1,
         input: &input,
         output: &output,
+        output_sha256: &output_sha256,
         targets: targets
             .iter()
             .cloned()
@@ -139,42 +174,33 @@ pub fn run(
             })
             .collect(),
     };
-    // Finish every target and stage both artefacts before replacing an output.
-    // Malformed responses or a later target failure never publish partial captions.
-    let staged_srt = ScopedTempPath::file(parent_dir(&output), "translated", Some("srt"));
-    let staged_report =
-        ScopedTempPath::file(parent_dir(&output), "translation-review", Some("json"));
-    write_srt_file(staged_srt.path(), &cues)?;
-    atomic_write(staged_report.path(), serde_json::to_vec_pretty(&report)?)?;
-    let previous_report = if review_report.exists() {
-        Some(std::fs::read(&review_report).context("failed to preserve existing review report")?)
-    } else {
-        None
-    };
-    staged_report.persist(&review_report)?;
-    if let Err(error) = staged_srt.persist(&output) {
-        match previous_report {
-            Some(contents) => atomic_write(&review_report, contents).context(
-                "subtitle publication failed and the previous report could not be restored",
-            )?,
-            None => std::fs::remove_file(&review_report).context(
-                "subtitle publication failed and the staged review report could not be removed",
-            )?,
-        }
-        return Err(error);
-    }
+    let report_bytes = serde_json::to_vec_pretty(&report)?;
+    publication.prepare(
+        stage,
+        &request_hash,
+        before,
+        output_sha256,
+        &report_bytes,
+        review_issues,
+    )?;
+    publication.recover()?;
+    Ok(finish(review_issues, "translated"))
+}
 
-    Ok(TranslateOutput {
-        input,
-        output,
+fn request_hash(
+    input: &Path,
+    input_hash: &str,
+    targets: &[String],
+    append: bool,
+    config: &TranslateConfig,
+) -> Result<String> {
+    Ok(sha256_bytes(&serde_json::to_vec(&(
+        input.canonicalize()?,
+        input_hash,
         targets,
         append,
-        model,
-        verification_model,
-        review_report,
-        review_issues,
-        status: "translated",
-    })
+        config,
+    ))?))
 }
 
 fn resolve_targets(config_targets: &[String], cli_targets: Vec<String>) -> Result<Vec<String>> {

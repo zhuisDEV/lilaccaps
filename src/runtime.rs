@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +9,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 use crate::config::{Config, ConfigPaths, TranscribeEngine};
+
+mod appledouble;
+mod hash;
+mod publication;
+pub use appledouble::is_appledouble;
+pub use hash::{file_sha256, finish_sha256, sha256_bytes};
+pub(crate) use publication::rename_new;
+pub use publication::{
+    copy_verified_video, publish_new_directory, publish_new_file, sync_directory,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct CommandDependency {
@@ -66,14 +77,6 @@ pub const UV_DEPENDENCY: CommandDependency = CommandDependency {
     version_args: &["--version"],
 };
 
-pub const CODEX_DEPENDENCY: CommandDependency = CommandDependency {
-    name: "codex",
-    purpose: "run optional text-only subtitle cleanup",
-    install_hint: "Install and authenticate the Codex CLI, then rerun lilaccaps doctor",
-    brew_package: None,
-    version_args: &["--version"],
-};
-
 const BREW_DEPENDENCY: CommandDependency = CommandDependency {
     name: "brew",
     purpose: "install missing lilaccaps prerequisites automatically",
@@ -107,7 +110,12 @@ pub struct RuntimeHealth {
     pub uv_available: bool,
     pub codex_available: bool,
     pub transcription_engine_ready: bool,
+    pub cleanup_enabled: bool,
     pub cleanup_ready: bool,
+    pub source_review_ready: bool,
+    pub translation_ready: bool,
+    pub render_ready: bool,
+    pub translated_workflow_ready: bool,
     pub build_ready: bool,
     pub fallback_renderer_ready: bool,
     pub model_ready: bool,
@@ -127,6 +135,7 @@ pub struct DependencyStatus {
 #[derive(Debug, Clone)]
 pub struct DoctorReport {
     pub statuses: Vec<DependencyStatus>,
+    decoder_ready: bool,
     pub missing_commands: Vec<String>,
     pub advisories: Vec<String>,
     pub brew_packages: Vec<String>,
@@ -158,7 +167,14 @@ impl ScopedTempPath {
     pub fn directory(parent: &Path, prefix: &str) -> Result<Self> {
         ensure_dir(parent)?;
         let path = unique_temp_path(parent, prefix, None);
-        fs::create_dir(&path)
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
             .with_context(|| format!("failed to create temporary directory {}", path.display()))?;
         Ok(Self {
             path,
@@ -167,8 +183,39 @@ impl ScopedTempPath {
         })
     }
 
+    /// Reserve a private sibling before writing captions or handing the path to FFmpeg.
+    pub fn private_file(
+        parent: &Path,
+        prefix: &str,
+        extension: Option<&str>,
+    ) -> Result<(Self, fs::File)> {
+        let path = unique_temp_path(parent, prefix, extension);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let handle = options
+            .open(&path)
+            .with_context(|| format!("failed to create temporary file {}", path.display()))?;
+        Ok((
+            Self {
+                path,
+                is_dir: false,
+                active: true,
+            },
+            handle,
+        ))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn keep(mut self) {
+        self.active = false;
     }
 
     pub fn persist(mut self, destination: &Path) -> Result<()> {
@@ -219,14 +266,47 @@ pub fn atomic_write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("lilaccaps-output");
-    let temporary = ScopedTempPath::file(parent_dir(path), prefix, Some("tmp"));
-    fs::write(temporary.path(), contents).with_context(|| {
+    let (temporary, mut file) =
+        ScopedTempPath::private_file(parent_dir(path), prefix, Some("tmp"))?;
+    file.write_all(contents.as_ref()).with_context(|| {
         format!(
             "failed to write temporary file {}",
             temporary.path().display()
         )
     })?;
+    drop(file);
+    preserve_destination_permissions(temporary.path(), path)?;
     temporary.persist(path)
+}
+
+/// Apply the existing file's access bits only after all private data has been written.
+pub fn preserve_destination_permissions(staged: &Path, destination: &Path) -> Result<()> {
+    let metadata = match fs::metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", destination.display()));
+        }
+    };
+    if !metadata.is_file() {
+        bail!(
+            "destination is not a regular file: {}",
+            destination.display()
+        );
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() & 0o777);
+    }
+    fs::set_permissions(staged, permissions).with_context(|| {
+        format!(
+            "failed to preserve permissions for {}",
+            destination.display()
+        )
+    })
 }
 
 pub fn cargo_bin_dir() -> Result<PathBuf> {
@@ -308,15 +388,101 @@ pub fn tmp_dir(runtime_home: &Path) -> PathBuf {
     runtime_home.join("tmp")
 }
 
-pub fn ensure_runtime_marker(runtime_home: &Path) -> Result<PathBuf> {
-    let marker = runtime_home.join(RUNTIME_MARKER_FILE);
-    atomic_write(&marker, "managed by lilaccaps\n")
-        .with_context(|| format!("failed to write runtime marker {}", marker.display()))?;
-    Ok(marker)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeOwnership {
+    Dedicated,
+    Legacy,
 }
 
-pub fn runtime_marker_path(runtime_home: &Path) -> PathBuf {
-    runtime_home.join(RUNTIME_MARKER_FILE)
+const DEDICATED_RUNTIME: &[u8] = b"dedicated lilaccaps runtime v2\n";
+const LEGACY_RUNTIME: &[u8] = b"managed by lilaccaps\n";
+
+fn runtime_ownership(runtime_home: &Path) -> Result<Option<RuntimeOwnership>> {
+    let marker = runtime_home.join(RUNTIME_MARKER_FILE);
+    let metadata = match fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if metadata.is_file() && metadata.len() <= 64 {
+        match fs::read(&marker)?.as_slice() {
+            DEDICATED_RUNTIME => return Ok(Some(RuntimeOwnership::Dedicated)),
+            LEGACY_RUNTIME => return Ok(Some(RuntimeOwnership::Legacy)),
+            _ => {}
+        }
+    }
+    bail!("invalid lilaccaps runtime marker: {}", marker.display())
+}
+
+pub fn ensure_runtime_marker(runtime_home: &Path, config_path: &Path) -> Result<()> {
+    let directory = checked_runtime_directory(runtime_home)?;
+    for name in ["models", "tmp", "watermarks"] {
+        let path = directory.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_dir() => bail!(
+                "managed runtime path is not a real directory: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    if runtime_ownership(&directory)?.is_some() {
+        return Ok(());
+    }
+    // Config initialisation may already have created the runtime directory and
+    // placed the explicitly selected config in it. It confers ownership of no
+    // other entries, including a sibling hard link.
+    let config_in_home = parent_dir(config_path).canonicalize().ok().as_ref() == Some(&directory);
+    let default_runtime = is_default_runtime_directory(&directory)?;
+    let mut legacy_default = false;
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        if config_in_home && Some(entry.file_name().as_os_str()) == config_path.file_name() {
+            continue;
+        }
+        // Pre-marker releases and standalone commands can populate the default
+        // runtime before install. Keep their directory ownership conservative.
+        if default_runtime
+            && matches!(
+                entry.file_name().to_str(),
+                Some(
+                    "tmp"
+                        | "models"
+                        | "watermarks"
+                        | "bootstrap.md"
+                        | "helpers"
+                        | "caption-checkpoints"
+                )
+            )
+        {
+            legacy_default = true;
+            continue;
+        }
+        bail!(
+            "refusing to adopt nonempty unowned runtime home: {}",
+            directory.display()
+        );
+    }
+    let marker = directory.join(RUNTIME_MARKER_FILE);
+    // The exact, complete marker is required to authorise removal. Exclusive
+    // create also works on removable volumes without hard links or exclusive rename.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&marker)
+        .with_context(|| format!("failed to create runtime marker {}", marker.display()))?;
+    file.write_all(if legacy_default {
+        LEGACY_RUNTIME
+    } else {
+        DEDICATED_RUNTIME
+    })?;
+    file.sync_all()
+        .with_context(|| format!("failed to save runtime marker {}", marker.display()))
 }
 
 pub fn unique_temp_path(parent: &Path, prefix: &str, extension: Option<&str>) -> PathBuf {
@@ -367,7 +533,7 @@ pub fn paths_refer_to_same_file(left: &Path, right: &Path) -> Result<bool> {
     }
 }
 
-pub fn validate_runtime_home_for_removal(runtime_home: &Path) -> Result<PathBuf> {
+fn checked_runtime_directory(runtime_home: &Path) -> Result<PathBuf> {
     if !runtime_home.is_absolute() {
         bail!(
             "refusing to remove non-absolute runtime home: {}",
@@ -430,16 +596,94 @@ pub fn validate_runtime_home_for_removal(runtime_home: &Path) -> Result<PathBuf>
         );
     }
 
-    let default_runtime = home.join(".lilac").join("lilaccaps");
-    if !runtime_marker_path(&canonical).is_file() && canonical != default_runtime {
-        bail!(
+    Ok(canonical)
+}
+
+fn is_default_runtime_directory(directory: &Path) -> Result<bool> {
+    let home = dirs::home_dir()
+        .context("failed to detect home directory")?
+        .canonicalize()?;
+    Ok(directory == home.join(".lilac/lilaccaps"))
+}
+
+pub fn validate_runtime_home_for_removal(
+    runtime_home: &Path,
+) -> Result<(PathBuf, RuntimeOwnership)> {
+    let canonical = checked_runtime_directory(runtime_home)?;
+    let ownership = match runtime_ownership(&canonical)? {
+        Some(ownership) => ownership,
+        None if is_default_runtime_directory(&canonical)? => RuntimeOwnership::Legacy,
+        None => bail!(
             "refusing to remove unowned runtime home without {}: {}",
             RUNTIME_MARKER_FILE,
             canonical.display()
-        );
-    }
+        ),
+    };
+    Ok((canonical, ownership))
+}
 
-    Ok(canonical)
+pub fn remove_runtime_files(
+    directory: &Path,
+    ownership: RuntimeOwnership,
+    skill_path: &Path,
+) -> Result<()> {
+    let manual_path = skill_path.with_file_name("README.md");
+    for name in [
+        "models",
+        "tmp",
+        "watermarks",
+        "helpers",
+        "caption-checkpoints",
+    ] {
+        let path = directory.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        // A custom agent.skill_path may live under a runtime subdirectory.
+        // The document checks have already removed any unmodified copies.
+        let contains_kept_skill = [skill_path, manual_path.as_path()].iter().any(|document| {
+            fs::symlink_metadata(document).is_ok()
+                && parent_dir(document)
+                    .canonicalize()
+                    .is_ok_and(|parent| parent.starts_with(&path))
+        });
+        if ownership == RuntimeOwnership::Dedicated && !contains_kept_skill {
+            if name == "watermarks" {
+                for entry in fs::read_dir(&path)? {
+                    let entry = entry?;
+                    if let Some(name) = entry.file_name().to_str()
+                        && crate::watermark_presets::load(directory, name).is_ok()
+                    {
+                        crate::watermark_presets::remove(directory, name)?;
+                    }
+                }
+                remove_empty_directory(&path)?;
+            } else {
+                fs::remove_dir_all(&path)?;
+            }
+        } else {
+            // A legacy marker could have been placed in an arbitrary user's
+            // directory. Existing cache names don't establish ownership.
+            remove_empty_directory(&path)?;
+        }
+    }
+    let marker = directory.join(RUNTIME_MARKER_FILE);
+    if runtime_ownership(directory)?.is_some() {
+        fs::remove_file(marker)?;
+    }
+    remove_empty_directory(directory)
+}
+
+fn remove_empty_directory(path: &Path) -> Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("failed to remove directory {}", path.display())),
+    }
 }
 
 pub fn command_exists(name: &str) -> bool {
@@ -458,39 +702,52 @@ pub fn command_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-pub fn ensure_cleanup_command(command: &str) -> Result<()> {
-    cleanup_command_health(command).map_err(anyhow::Error::msg)
-}
-
-fn cleanup_command_ready(command: &str) -> bool {
-    cleanup_command_health(command).is_ok()
-}
-
-fn cleanup_command_health(command: &str) -> std::result::Result<(), String> {
-    let Some(path) = command_path(command) else {
-        return Err(format!(
-            "cleanup command `{command}` was not found; install Codex CLI or update transcribe.cleanup.command"
-        ));
+fn caption_agent_status(config: &Config, translation: bool) -> DependencyStatus {
+    let (section, command, home, validation) = if translation {
+        (
+            "translate",
+            config.translate.command.as_str(),
+            config.translate.codex_home.as_deref(),
+            crate::translate::validate_config(&config.translate),
+        )
+    } else {
+        (
+            "transcribe.cleanup",
+            config.transcribe.cleanup.command.as_str(),
+            config.transcribe.cleanup.codex_home.as_deref(),
+            crate::translate::validate_agent_config(
+                &config.transcribe.cleanup.command,
+                &config.transcribe.cleanup.model,
+                &config.transcribe.cleanup.reasoning_effort,
+                "transcribe.cleanup",
+            ),
+        )
     };
-    let output = Command::new(&path)
-        .arg("--version")
-        .output()
-        .map_err(|error| {
-            format!(
-                "cleanup command `{}` could not start: {error}",
-                path.display()
-            )
-        })?;
-    if output.status.success() {
-        return Ok(());
+    let result =
+        validation.and_then(|()| crate::translate::preflight_agent(command, home, section));
+    let path = command_path(command);
+    DependencyStatus {
+        dependency: CommandDependency {
+            name: if translation {
+                "translation"
+            } else {
+                "source_review"
+            },
+            purpose: if translation {
+                "translate and independently verify captions"
+            } else {
+                "review source captions before translation"
+            },
+            install_hint: "Check the configured Codex command, its required flags and selected ChatGPT login",
+            brew_package: None,
+            version_args: &[],
+        },
+        available: path.is_some(),
+        healthy: result.is_ok(),
+        path,
+        version: None,
+        error: result.err().map(|error| error.to_string()),
     }
-    let detail = first_output_line(&output.stderr)
-        .or_else(|| first_output_line(&output.stdout))
-        .unwrap_or_else(|| format!("exited with status {}", output.status));
-    Err(format!(
-        "cleanup command `{}` failed its health check: {detail}",
-        path.display()
-    ))
 }
 
 pub fn ensure_dependency(dep: CommandDependency) -> Result<()> {
@@ -630,6 +887,7 @@ pub fn collect_doctor_report() -> DoctorReport {
 
     DoctorReport {
         statuses,
+        decoder_ready: false,
         missing_commands,
         advisories,
         brew_packages,
@@ -639,46 +897,40 @@ pub fn collect_doctor_report() -> DoctorReport {
 
 pub fn collect_doctor_report_for_config(config: &Config) -> DoctorReport {
     let mut report = collect_doctor_report();
-    let optional = [UV_DEPENDENCY, CODEX_DEPENDENCY];
-    for dependency in optional {
-        let status = probe_dependency(dependency);
-        let required = match dependency.name {
-            "uv" => config.transcribe.engine == TranscribeEngine::FasterWhisper,
-            "codex" => {
-                config.transcribe.cleanup.enabled && config.transcribe.cleanup.command == "codex"
+    let uv = probe_dependency(UV_DEPENDENCY);
+    if config.transcribe.engine == TranscribeEngine::FasterWhisper {
+        if !uv.healthy {
+            report.missing_commands.push("uv".to_string());
+            report
+                .advisories
+                .push("faster-whisper requires a working uv executable on PATH".to_string());
+            if !report.brew_packages.iter().any(|package| package == "uv") {
+                report.brew_packages.push("uv".to_string());
             }
-            _ => false,
-        };
-        if required && !status.healthy {
-            report.missing_commands.push(dependency.name.to_string());
-            report.advisories.push(if let Some(error) = &status.error {
-                format!(
-                    "{} was found but failed its health check: {}. {}",
-                    dependency.name, error, dependency.install_hint
-                )
-            } else {
-                format!(
-                    "{} is required to {} but was not found on PATH. {}",
-                    dependency.name, dependency.purpose, dependency.install_hint
-                )
-            });
-            if let Some(package) = dependency.brew_package
-                && !report.brew_packages.iter().any(|item| item == package)
-            {
-                report.brew_packages.push(package.to_string());
+        }
+        let decoder = crate::faster_whisper::dependency_ready(&config.runtime.home);
+        report.decoder_ready = decoder.is_ok();
+        if let Err(error) = decoder {
+            report
+                .advisories
+                .push(format!("local ASR dependencies are not ready: {error}"));
+        }
+    }
+    report.statuses.push(uv);
+    for translation in [false, true] {
+        let status = caption_agent_status(config, translation);
+        if let Some(error) = &status.error {
+            report.advisories.push(error.clone());
+            // Optional agent capabilities must not prevent a local-only install.
+            if !translation && config.transcribe.cleanup.enabled {
+                report
+                    .missing_commands
+                    .push(status.dependency.name.to_string());
             }
         }
         report.statuses.push(status);
     }
-    if config.transcribe.cleanup.enabled
-        && config.transcribe.cleanup.command != "codex"
-        && let Err(error) = cleanup_command_health(&config.transcribe.cleanup.command)
-    {
-        report
-            .missing_commands
-            .push(config.transcribe.cleanup.command.clone());
-        report.advisories.push(error);
-    }
+    report.advisories.push("Caption readiness checks CLI capabilities and selected ChatGPT login only; model access and token freshness are not verified without an explicit model smoke request".to_string());
     report.can_fix_with_brew = cfg!(target_os = "macos")
         && command_exists(BREW_DEPENDENCY.name)
         && !report.brew_packages.is_empty();
@@ -797,16 +1049,26 @@ fn relink_ffmpeg_full_if_installed() -> Result<()> {
     )
 }
 
-pub fn detect_runtime_health(paths: &ConfigPaths, config: &Config) -> RuntimeHealth {
+pub fn detect_runtime_health(
+    paths: &ConfigPaths,
+    config: &Config,
+    report: &DoctorReport,
+) -> RuntimeHealth {
     let install_path = install_binary_path().ok();
     let installed = install_path.as_ref().is_some_and(|path| path.exists());
-    let cargo_available = probe_dependency(CARGO_DEPENDENCY).healthy;
-    let ffmpeg_available = probe_dependency(FFMPEG_DEPENDENCY).healthy;
-    let ffprobe_available = probe_dependency(FFPROBE_DEPENDENCY).healthy;
-    let cmake_available = probe_dependency(CMAKE_DEPENDENCY).healthy;
-    let magick_available = probe_dependency(MAGICK_DEPENDENCY).healthy;
-    let uv_available = probe_dependency(UV_DEPENDENCY).healthy;
-    let codex_available = probe_dependency(CODEX_DEPENDENCY).healthy;
+    let status = |name: &str| report.statuses.iter().find(|s| s.dependency.name == name);
+    let healthy = |name: &str| status(name).is_some_and(|s| s.healthy);
+    let cargo_available = healthy("cargo");
+    let ffmpeg_available = healthy("ffmpeg");
+    let ffprobe_available = healthy("ffprobe");
+    let cmake_available = healthy("cmake");
+    let magick_available = healthy("magick");
+    let uv_available = healthy("uv");
+    let source_review_ready = healthy("source_review");
+    let translation_ready = healthy("translation");
+    let codex_available = ["source_review", "translation"]
+        .iter()
+        .all(|name| status(name).is_some_and(|s| s.available));
     let model_path = crate::model::resolved_model_path(paths, config).ok();
     let model_ready = model_path
         .as_ref()
@@ -818,10 +1080,22 @@ pub fn detect_runtime_health(paths: &ConfigPaths, config: &Config) -> RuntimeHea
         });
     let transcription_engine_ready = match config.transcribe.engine {
         TranscribeEngine::WhisperRs => model_ready,
-        TranscribeEngine::FasterWhisper => uv_available,
+        TranscribeEngine::FasterWhisper => uv_available && report.decoder_ready,
     };
-    let cleanup_ready = !config.transcribe.cleanup.enabled
-        || cleanup_command_ready(&config.transcribe.cleanup.command);
+    let cleanup_ready = source_review_ready;
+    let fallback_renderer_ready = ffmpeg_available && ffprobe_available && magick_available;
+    let configured_overlay =
+        crate::pipelines::burnin::configured_style(config, None, None).uses_overlay_renderer();
+    let native_renderer_ready = !configured_overlay
+        && ffmpeg_available
+        && crate::media::ffmpeg_supports_filter("subtitles").unwrap_or(false);
+    let render_ready =
+        ffmpeg_available && ffprobe_available && (fallback_renderer_ready || native_renderer_ready);
+    let translated_workflow_ready = transcription_engine_ready
+        && model_ready
+        && source_review_ready
+        && translation_ready
+        && render_ready;
 
     let mut missing = Vec::new();
     if !paths.config_path.exists() {
@@ -845,7 +1119,7 @@ pub fn detect_runtime_health(paths: &ConfigPaths, config: &Config) -> RuntimeHea
     if !transcription_engine_ready {
         missing.push("transcription_engine".to_string());
     }
-    if !cleanup_ready {
+    if config.transcribe.cleanup.enabled && !cleanup_ready {
         missing.push("cleanup".to_string());
     }
 
@@ -861,9 +1135,14 @@ pub fn detect_runtime_health(paths: &ConfigPaths, config: &Config) -> RuntimeHea
         uv_available,
         codex_available,
         transcription_engine_ready,
+        cleanup_enabled: config.transcribe.cleanup.enabled,
         cleanup_ready,
+        source_review_ready,
+        translation_ready,
+        render_ready,
+        translated_workflow_ready,
         build_ready: cargo_available && cmake_available,
-        fallback_renderer_ready: magick_available,
+        fallback_renderer_ready,
         model_ready,
         missing,
     }
@@ -896,6 +1175,41 @@ mod tests {
             "lilaccaps-runtime-{name}-{}-{unique}",
             std::process::id()
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caption_readiness_is_independent_of_cleanup_enabled_and_checks_each_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            ScopedTempPath::directory(&std::env::temp_dir(), "caption-capabilities").unwrap();
+        let command = directory.path().join("working-codex");
+        fs::write(&command, "#!/bin/sh\nif [ \"$1 $2\" = 'exec --help' ]; then\n echo '--ignore-user-config --sandbox --ephemeral --skip-git-repo-check --config --output-schema --output-last-message --model'\nelse\n echo 'Logged in using ChatGPT'\nfi\n").unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = crate::config::default_config().unwrap();
+        assert!(!config.transcribe.cleanup.enabled);
+        config.transcribe.cleanup.command = directory
+            .path()
+            .join("missing-codex")
+            .to_string_lossy()
+            .into_owned();
+        config.translate.command = command.to_string_lossy().into_owned();
+        let source = super::caption_agent_status(&config, false);
+        let translation = super::caption_agent_status(&config, true);
+        assert!(
+            !source.healthy,
+            "disabled cleanup must not imply source review is ready"
+        );
+        assert!(source.error.unwrap().contains("transcribe.cleanup.command"));
+        assert!(
+            translation.healthy,
+            "translation must check its own configured command"
+        );
+        assert_eq!(translation.path, Some(command));
+        config.translate.codex_home = Some(directory.path().join("missing-profile"));
+        let translation = super::caption_agent_status(&config, true);
+        assert!(!translation.healthy);
+        assert!(translation.error.unwrap().contains("translate.codex_home"));
     }
 
     #[test]
@@ -976,6 +1290,7 @@ mod tests {
 
         let report = DoctorReport {
             statuses: Vec::new(),
+            decoder_ready: false,
             missing_commands: vec!["ffmpeg".to_string()],
             advisories: vec!["ffmpeg missing".to_string()],
             brew_packages: vec!["ffmpeg".to_string()],
@@ -1051,6 +1366,22 @@ mod tests {
         fs::remove_dir_all(dir).expect("test directory should be removed");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_start_private_and_preserve_existing_access_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = ScopedTempPath::directory(&std::env::temp_dir(), "file-modes").unwrap();
+        let path = directory.path().join("captions.srt");
+        super::atomic_write(&path, b"private").unwrap();
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        for preserved in [0o600, 0o640, 0o400] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(preserved)).unwrap();
+            super::atomic_write(&path, b"updated").unwrap();
+            assert_eq!(mode(), preserved);
+        }
+    }
+
     #[test]
     fn runtime_removal_requires_owned_safe_directory() {
         let root = test_dir("remove");
@@ -1060,11 +1391,12 @@ mod tests {
             .expect_err("unmarked custom runtime should be rejected");
         assert!(error.to_string().contains("unowned runtime home"));
 
-        ensure_runtime_marker(&runtime_home).expect("runtime marker should be written");
+        ensure_runtime_marker(&runtime_home, &runtime_home.join("config.toml"))
+            .expect("runtime marker should be written");
         let validated = validate_runtime_home_for_removal(&runtime_home)
             .expect("marked custom runtime should be accepted");
         assert_eq!(
-            validated,
+            validated.0,
             runtime_home.canonicalize().expect("path should resolve")
         );
 
@@ -1083,7 +1415,11 @@ mod tests {
                 .expect("temporary test path should have a name"),
         );
         fs::create_dir_all(&runtime_home).expect("runtime home should be created");
-        ensure_runtime_marker(&runtime_home).expect("runtime marker should be written");
+        fs::write(
+            runtime_home.join(super::RUNTIME_MARKER_FILE),
+            super::DEDICATED_RUNTIME,
+        )
+        .unwrap();
 
         let error = validate_runtime_home_for_removal(&runtime_home)
             .expect_err("shallow runtime should be rejected");

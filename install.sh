@@ -113,8 +113,6 @@ if ! has_command cargo || ! cargo --version >/dev/null 2>&1; then
   exit 1
 fi
 
-install_build_prereqs
-
 if [ -n "${LILACCAPS_INSTALL_ROOT:-}" ]; then
   install_root="$LILACCAPS_INSTALL_ROOT"
 elif [ -n "${CARGO_HOME:-}" ]; then
@@ -127,16 +125,45 @@ else
 fi
 
 case "$install_root" in
-  /)
-    printf '%s\n' "refusing to use the filesystem root as LILACCAPS_INSTALL_ROOT" >&2
-    exit 1
-    ;;
   /*) ;;
   *)
     printf '%s\n' "LILACCAPS_INSTALL_ROOT must be an absolute path: $install_root" >&2
     exit 1
     ;;
 esac
+
+# Resolve links in existing components and normalise missing ones without
+# creating directories. Cargo must see the same root that passed this check.
+remaining="${install_root#/}/"
+install_root=/
+while [ -n "$remaining" ]; do
+  component="${remaining%%/*}"
+  remaining="${remaining#*/}"
+  case "$component" in
+    '' | .) continue ;;
+    ..)
+      install_root="${install_root%/*}"
+      install_root="${install_root:-/}"
+      ;;
+    *)
+      install_root="${install_root%/}/$component"
+      if [ -d "$install_root" ]; then
+        install_root=$(CDPATH='' cd -P "$install_root" && pwd -P)
+      elif [ -e "$install_root" ] || [ -L "$install_root" ]; then
+        printf '%s\n' "LILACCAPS_INSTALL_ROOT contains a non-directory: $install_root" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+case "$install_root" in
+  / | //)
+    printf '%s\n' "refusing to use the filesystem root as LILACCAPS_INSTALL_ROOT" >&2
+    exit 1
+    ;;
+esac
+
+install_build_prereqs
 
 set -- cargo install --root "$install_root" --git "$git_url" --locked --force
 if [ -n "$tag" ]; then

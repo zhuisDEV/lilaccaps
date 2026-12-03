@@ -38,8 +38,9 @@ Run the main checks before opening a pull request:
 cargo fmt --all --check
 uvx ruff format --check python
 uvx ruff check python
-uvx ty check python
-uv run --script python/faster_whisper_helper.py --audio python/faster_whisper_helper.py --model large-v3-turbo --download-root /tmp/lilaccaps-model-check --check
+uvx ty@1.0.0 check python
+uv run --locked --script python/faster_whisper_helper.py --check
+python3 -m unittest discover -s python
 shellcheck install.sh
 actionlint
 gitleaks detect --source . --no-banner --redact
@@ -52,6 +53,23 @@ Build and smoke-test the release shape with `cargo build --release --locked`. Me
 should be exercised with real FFmpeg inputs, and output files should be checked with `ffprobe`.
 Changes to the faster-whisper path require a real uv-managed transcription fixture; cleanup changes
 require subprocess/schema tests that prove cue indexes, order, timestamps, and failure behavior.
+
+For changes to speech recognition, compare both local engines on the same recordings, model and
+language settings before and after the change. Include quiet speech, silence and noisy speech.
+Score recognised words and coverage warnings separately. Check each warning against the reference
+audio and report how often clean controls were flagged.
+
+## Releases
+
+1. Set the package version in `Cargo.toml` and `Cargo.lock`. Update `README.md` and `SKILL.md`
+   together. The installer embeds both files.
+2. Run the checks above, open a pull request and verify the macOS and Linux CI results. Merge the
+   reviewed change and check the CI run for the resulting `main` commit.
+3. Create an annotated `vX.Y.Z` tag on that commit, push it and publish a stable GitHub Release
+   for the tag. The updater discovers the release through GitHub and builds the tagged source.
+4. Exercise the published update in an existing installation. Use `lilaccaps update --skip-dependencies`
+   when dependencies are managed separately. Check `lilaccaps --version`, `lilaccaps status --json`
+   and the generated skill and manual at the configured agent path.
 
 ## Pull Requests
 

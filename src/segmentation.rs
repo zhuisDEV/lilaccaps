@@ -61,7 +61,22 @@ pub fn speech_windows(
     let merged_regions = merge_nearby_regions(raw_regions, min_silence_samples);
     let speech_regions = merged_regions
         .into_iter()
-        .filter(|region| region.len() >= min_speech_samples)
+        .filter(|region| {
+            if region.len() >= min_speech_samples {
+                return true;
+            }
+            if options.min_speech_ms > 400
+                || region.len() < milliseconds_to_samples(100, sample_rate)
+            {
+                return false;
+            }
+            // A single, modulated syllable can carry the whole answer ("no").
+            // Keep it with nearby context, while rejecting short, steady bursts.
+            let levels = &frame_levels[region.start / frame_size..region.end.div_ceil(frame_size)];
+            let softest = levels.iter().copied().fold(f32::INFINITY, f32::min);
+            let loudest = levels.iter().copied().fold(0.0, f32::max);
+            loudest > softest * 2.0 && loudest > threshold * 2.0
+        })
         .collect::<Vec<_>>();
     let speech_sample_count = speech_regions.iter().map(Range::len).sum();
     let speech_region_count = speech_regions.len();
@@ -70,8 +85,13 @@ pub fn speech_windows(
     let padded_regions = speech_regions
         .into_iter()
         .map(|region| {
-            region.start.saturating_sub(padding_samples)
-                ..region.end.saturating_add(padding_samples).min(audio.len())
+            let padding = if region.len() < min_speech_samples {
+                padding_samples.max(milliseconds_to_samples(1800, sample_rate))
+            } else {
+                padding_samples
+            };
+            region.start.saturating_sub(padding)
+                ..region.end.saturating_add(padding).min(audio.len())
         })
         .collect::<Vec<_>>();
     let padded_regions = merge_nearby_regions(padded_regions, 0);
@@ -249,6 +269,25 @@ mod tests {
 
         assert_eq!(plan.speech_region_count, 1);
         assert_eq!(plan.windows, vec![70..356]);
+    }
+
+    #[test]
+    fn short_modulated_reply_survives_with_context_and_respects_a_stricter_minimum() {
+        let mut audio = vec![0.0; 700];
+        audio[18..30].fill(0.03);
+        audio[30..44].fill(0.15);
+        audio[160..360].fill(0.20);
+        let plan = speech_windows(&audio, 100, options());
+        assert_eq!(plan.speech_region_count, 2);
+        assert_eq!(plan.windows, vec![0..390]);
+        let stricter = SpeechWindowOptions {
+            min_speech_ms: 700,
+            ..options()
+        };
+        assert_eq!(
+            speech_windows(&audio, 100, stricter).windows,
+            vec![130..390]
+        );
     }
 
     #[test]

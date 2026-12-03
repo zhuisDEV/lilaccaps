@@ -1,3 +1,11 @@
+mod audio;
+mod coverage;
+mod gaps;
+pub(crate) use gaps::CoverageGaps;
+mod quality;
+pub(crate) use audio::NoSpeech;
+use quality::language_issues;
+
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -8,10 +16,11 @@ use whisper_rs::{
     get_lang_str, install_logging_hooks,
 };
 
+use crate::caption_agent::ReviewIssue;
 use crate::cleanup::clean_cues;
 use crate::config::{
-    TranscribeConfig, TranscribeEngine, TranscribeSegmentationMode, load_or_init_config,
-    validate_transcribe_config,
+    LoadedConfig, TranscribeConfig, TranscribeEngine, TranscribeSegmentationMode,
+    load_or_init_config, validate_transcribe_config,
 };
 use crate::faster_whisper;
 use crate::media::{ensure_ffmpeg_available, extract_audio_to_wav};
@@ -21,8 +30,8 @@ use crate::runtime::{
 };
 use crate::segmentation::{SpeechWindowOptions, fixed_windows, speech_windows};
 use crate::subtitles::{
-    CuePolicy, SubtitleCue, TimedWord, build_cues_from_timed_words, optimize_cues, validate_cues,
-    write_transcript_srt_file,
+    CuePolicy, SubtitleCue, TimedSegment, TimedWord, build_cues_from_timed_words,
+    is_silence_marker, optimize_cues, validate_cues, write_transcript_srt_file,
 };
 
 static WHISPER_LOGGING_HOOKS: Once = Once::new();
@@ -41,6 +50,8 @@ pub struct TranscribeOutput {
     pub decoding_strategy: &'static str,
     pub cue_count: usize,
     pub qa_warning_count: usize,
+    pub review_issues: Vec<ReviewIssue>,
+    pub(crate) coverage_gaps: CoverageGaps,
     pub cue_timing: &'static str,
     pub segmentation_strategy: &'static str,
     pub window_count: usize,
@@ -66,6 +77,7 @@ struct AttemptDiagnostics {
 #[derive(Debug)]
 struct DecodedTranscript {
     cues: Vec<SubtitleCue>,
+    review_issues: Vec<ReviewIssue>,
     language: String,
     fallback_language_used: bool,
     fallback_decoding_used: bool,
@@ -160,10 +172,25 @@ pub fn run(
     if !input.exists() {
         bail!("input media does not exist: {}", input.display());
     }
-
     ensure_ffmpeg_available()?;
     let mut loaded = load_or_init_config(config_path)?;
     apply_transcribe_overrides(&mut loaded.config.transcribe, engine, model, cleanup)?;
+    run_configured(
+        input,
+        &loaded,
+        output,
+        lang,
+        loaded.config.transcribe.cleanup.enabled,
+    )
+}
+
+pub(crate) fn run_configured(
+    input: PathBuf,
+    loaded: &LoadedConfig,
+    output: Option<PathBuf>,
+    lang: Option<String>,
+    for_review: bool,
+) -> Result<TranscribeOutput> {
     ensure_dir(&loaded.paths.runtime_home)?;
     ensure_dir(&tmp_dir(&loaded.paths.runtime_home))?;
 
@@ -180,6 +207,24 @@ pub fn run(
             output.display()
         )
     })?;
+
+    let audio_prefix = input
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("transcribe-audio");
+    let temp_dir = tmp_dir(&loaded.paths.runtime_home);
+    let (audio, _) = ScopedTempPath::private_file(&temp_dir, audio_prefix, Some("wav"))?;
+    let language = resolve_language(lang.as_deref(), Some(&loaded.config.transcribe.language))?;
+    let audio_start_cs = extract_audio_to_wav(&input, audio.path())?;
+    let levelled = audio::prepare(
+        audio.path(),
+        &temp_dir,
+        loaded.config.transcribe.level_quiet_audio,
+    )?;
+    let input_wav = levelled.as_ref().unwrap_or(&audio).path();
+    if levelled.is_some() && loaded.config.transcribe.engine == TranscribeEngine::WhisperRs {
+        eprintln!("transcribe_audio_levelling = applied");
+    }
 
     let (engine_label, model_path) = match loaded.config.transcribe.engine {
         TranscribeEngine::WhisperRs => {
@@ -202,19 +247,38 @@ pub fn run(
                 }),
         ),
     };
-    let audio_prefix = input
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("transcribe-audio");
-    let audio = ScopedTempPath::file(
-        &tmp_dir(&loaded.paths.runtime_home),
-        audio_prefix,
-        Some("wav"),
-    );
-    let language = resolve_language(lang.as_deref(), Some(&loaded.config.transcribe.language))?;
-    extract_audio_to_wav(&input, audio.path())?;
+    let decoded = match loaded.config.transcribe.engine {
+        TranscribeEngine::WhisperRs => transcribe_to_cues(
+            &model_path,
+            input_wav,
+            language.as_deref(),
+            &loaded.config.transcribe,
+        ),
+        TranscribeEngine::FasterWhisper => transcribe_with_faster_whisper(
+            &loaded.paths.runtime_home,
+            audio.path(),
+            levelled.as_ref().map(ScopedTempPath::path),
+            language.as_deref(),
+            &loaded.config.transcribe,
+            for_review,
+        ),
+    };
+    let decoded = match decoded {
+        Err(error) if error.is::<NoSpeech>() || error.is::<gaps::EmptyDecode>() => {
+            let gaps = CoverageGaps::from_audio(
+                coverage::suspect_gaps(audio.path(), &[])?,
+                audio_start_cs,
+            );
+            if !gaps.is_empty() {
+                return Err(gaps.into());
+            }
+            return Err(error);
+        }
+        other => other?,
+    };
     let DecodedTranscript {
         mut cues,
+        mut review_issues,
         language: effective_language,
         fallback_language_used,
         fallback_decoding_used,
@@ -222,26 +286,34 @@ pub fn run(
         cue_timing,
         segmentation_strategy,
         window_count,
-    } = match loaded.config.transcribe.engine {
-        TranscribeEngine::WhisperRs => transcribe_to_cues(
-            &model_path,
-            audio.path(),
-            language.as_deref(),
-            &loaded.config.transcribe,
-        )?,
-        TranscribeEngine::FasterWhisper => transcribe_with_faster_whisper(
-            &loaded.paths.runtime_home,
-            audio.path(),
-            language.as_deref(),
-            &loaded.config.transcribe,
-        )?,
-    };
+    } = decoded;
+    let gaps =
+        CoverageGaps::from_audio(coverage::suspect_gaps(audio.path(), &cues)?, audio_start_cs);
+    for cue in &mut cues {
+        cue.start_cs = cue.start_cs.saturating_add(audio_start_cs);
+        cue.end_cs = cue.end_cs.saturating_add(audio_start_cs);
+    }
+    let gap_issues = gaps.issues_for(cues.iter().map(|cue| {
+        (
+            cue.index,
+            cue.start_cs.saturating_mul(10),
+            cue.end_cs.saturating_mul(10),
+        )
+    }));
+    for issue in &gap_issues {
+        eprintln!(
+            "transcribe_qa_warning = cue {}: {}",
+            issue.cue_id, issue.message
+        );
+    }
+    review_issues.extend(gap_issues);
     let cleanup_status = if loaded.config.transcribe.cleanup.enabled {
-        cues = clean_cues(
+        (cues, review_issues) = clean_cues(
             &loaded.paths.runtime_home,
             &effective_language,
             &loaded.config.transcribe.cleanup,
             &cues,
+            &review_issues,
         )?;
         format!("codex:{}", loaded.config.transcribe.cleanup.model)
     } else {
@@ -250,6 +322,15 @@ pub fn run(
     let qa_warnings = validate_cues(&cues, cue_policy(&loaded.config.transcribe))?.warnings;
     for warning in &qa_warnings {
         eprintln!("transcribe_qa_warning = {warning}");
+    }
+    for issue in review_issues
+        .iter()
+        .filter(|issue| issue.kind != "coverage_gap")
+    {
+        eprintln!(
+            "transcribe_qa_warning = cue {}: {} (check the recording)",
+            issue.cue_id, issue.kind
+        );
     }
     write_transcript_srt_file(&output, &cues)?;
 
@@ -264,7 +345,9 @@ pub fn run(
         fallback_decoding_used,
         decoding_strategy,
         cue_count: cues.len(),
-        qa_warning_count: qa_warnings.len(),
+        qa_warning_count: qa_warnings.len() + review_issues.len(),
+        review_issues,
+        coverage_gaps: gaps,
         cue_timing,
         segmentation_strategy,
         window_count,
@@ -329,34 +412,58 @@ pub(crate) fn apply_transcribe_overrides(
 fn transcribe_with_faster_whisper(
     runtime_home: &Path,
     audio_path: &Path,
+    levelled_audio: Option<&Path>,
     language: Option<&str>,
     config: &TranscribeConfig,
+    for_review: bool,
 ) -> Result<DecodedTranscript> {
     let model = config
         .model
         .path
         .as_deref()
+        .map(std::path::absolute)
+        .transpose()?
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.model.id.clone());
-    let output = faster_whisper::transcribe(runtime_home, audio_path, &model, language)?;
-    if output.segments.is_empty() {
-        bail!("faster-whisper returned no subtitle segments");
-    }
-    let timed_cues = build_cues_from_timed_words(
-        &output.words,
-        cue_policy(config),
-        milliseconds_to_centiseconds(config.cues.pause_split_ms),
+    let output = faster_whisper::transcribe(
+        runtime_home,
+        audio_path,
+        levelled_audio,
+        &model,
+        language,
+        for_review,
+    )?;
+    let selected = select_segment_cues(
+        output.segments,
+        WordCueOptions {
+            policy: cue_policy(config),
+            pause_split_cs: milliseconds_to_centiseconds(config.cues.pause_split_ms),
+        },
     );
-    let words_match = timed_words_match_segments(&output.words, &output.segments);
-    let (raw_cues, cue_timing) = if !timed_cues.is_empty() && words_match {
-        (timed_cues, "word")
-    } else {
-        (output.segments, "segment-fallback")
-    };
+    if selected.cues.is_empty() {
+        if output.duration_after_vad_cs == 0 {
+            return Err(NoSpeech.into());
+        }
+        return Err(gaps::EmptyDecode(
+            "faster-whisper detected possible speech but returned no usable words; check the language or try another model".into()
+        ).into());
+    }
+    let cue_timing = timing_label(selected.word_segments, selected.fallback_segments);
+    let raw_cues = selected.cues;
     let media_duration_cs = output
         .duration_cs
         .max(raw_cues.last().map_or(0, |cue| cue.end_cs));
-    let cues = optimize_cues(raw_cues, media_duration_cs, cue_policy(config));
+    let mut origins = Vec::new();
+    let needs_origins = output
+        .scored_words
+        .iter()
+        .any(|word| word.probability < 0.50);
+    let cues = crate::subtitles::optimize_cues_with_origins(
+        raw_cues,
+        media_duration_cs,
+        cue_policy(config),
+        needs_origins.then_some(&mut origins),
+    );
     validate_cues(&cues, cue_policy(config))?;
     eprintln!(
         "transcribe_segmentation = strategy=silero-vad windows=1 speech_duration={:.1}s audio_duration={:.1}s",
@@ -364,12 +471,18 @@ fn transcribe_with_faster_whisper(
         output.duration_cs as f64 / 100.0
     );
     eprintln!(
-        "transcribe_cue_timing = strategy={cue_timing} timed_words={} word_timed_windows={} fallback_windows={}",
-        output.words.len(),
-        usize::from(cue_timing == "word"),
-        usize::from(cue_timing != "word")
+        "transcribe_cue_timing = strategy={cue_timing} timed_words={} word_timed_segments={} fallback_segments={}",
+        selected.word_count, selected.word_segments, selected.fallback_segments
     );
     Ok(DecodedTranscript {
+        review_issues: quality::faster_review(
+            &cues,
+            &output.language,
+            output.language_probability,
+            &output.scored_words,
+            &output.second_listens,
+            &origins,
+        ),
         cues,
         language: output.language,
         fallback_language_used: false,
@@ -433,11 +546,26 @@ fn transcribe_to_cues(
     )
     .with_context(|| format!("failed to load whisper model {}", model_path.display()))?;
 
+    if !ctx.is_multilingual() && language.is_some_and(|lang| lang != "en") {
+        bail!(
+            "this Whisper model supports English only; select a multilingual model for the requested language"
+        );
+    }
+    let plan = transcription_windows(&audio, sample_rate, config)?;
+    let detect = || {
+        detect_language(
+            &ctx,
+            &detection_audio(&audio, sample_rate, &plan.speech_windows),
+        )
+    };
     let detected_language = match language {
         Some(_) => None,
-        None => Some(detect_language(&ctx, detection_audio(&audio, sample_rate))?),
+        None => Some(detect()?),
     };
-    let attempts = build_attempts(language, detected_language.as_deref());
+    let attempts = build_attempts(
+        language,
+        detected_language.as_ref().map(|(lang, _)| lang.as_str()),
+    );
     let mut diagnostics = Vec::new();
     for attempt in attempts {
         let (cues, attempt_diagnostics) = transcribe_attempt(
@@ -447,10 +575,16 @@ fn transcribe_to_cues(
             Some(attempt.language.as_str()),
             attempt.strategy,
             config,
+            &plan,
         )?;
         if !cues.is_empty() {
             validate_cues(&cues, cue_policy(config))?;
             return Ok(DecodedTranscript {
+                review_issues: language_issues(
+                    &attempt.language,
+                    detected_language.as_ref().map(|(_, p)| *p),
+                    &cues,
+                ),
                 cues,
                 language: attempt.language,
                 fallback_language_used: attempt.fallback_language_used,
@@ -464,46 +598,53 @@ fn transcribe_to_cues(
         diagnostics.push(attempt_diagnostics);
     }
 
-    if let Some(requested_language) = language {
-        let detected_language = detect_language(&ctx, detection_audio(&audio, sample_rate)).ok();
-        if let Some(detected_language) = detected_language.as_deref()
-            && detected_language != requested_language
-        {
-            for attempt in detected_language_attempts(detected_language) {
-                let (cues, attempt_diagnostics) = transcribe_attempt(
-                    &ctx,
-                    &audio,
-                    sample_rate,
-                    Some(attempt.language.as_str()),
-                    attempt.strategy,
-                    config,
-                )?;
-                if !cues.is_empty() {
-                    validate_cues(&cues, cue_policy(config))?;
-                    return Ok(DecodedTranscript {
-                        cues,
-                        language: attempt.language,
-                        fallback_language_used: attempt.fallback_language_used,
-                        fallback_decoding_used: attempt.fallback_decoding_used,
-                        decoding_strategy: attempt.strategy.label(),
-                        cue_timing: attempt_diagnostics.cue_timing,
-                        segmentation_strategy: attempt_diagnostics.segmentation_strategy,
-                        window_count: attempt_diagnostics.window_count,
-                    });
-                }
-                diagnostics.push(attempt_diagnostics);
+    if let Some(requested_language) = language
+        && let Ok((detected_language, probability)) = detect()
+        && detected_language != requested_language
+    {
+        for attempt in detected_language_attempts(&detected_language) {
+            let (cues, attempt_diagnostics) = transcribe_attempt(
+                &ctx,
+                &audio,
+                sample_rate,
+                Some(attempt.language.as_str()),
+                attempt.strategy,
+                config,
+                &plan,
+            )?;
+            if !cues.is_empty() {
+                validate_cues(&cues, cue_policy(config))?;
+                return Ok(DecodedTranscript {
+                    review_issues: language_issues(&attempt.language, Some(probability), &cues),
+                    cues,
+                    language: attempt.language,
+                    fallback_language_used: attempt.fallback_language_used,
+                    fallback_decoding_used: attempt.fallback_decoding_used,
+                    decoding_strategy: attempt.strategy.label(),
+                    cue_timing: attempt_diagnostics.cue_timing,
+                    segmentation_strategy: attempt_diagnostics.segmentation_strategy,
+                    window_count: attempt_diagnostics.window_count,
+                });
             }
+            diagnostics.push(attempt_diagnostics);
         }
     }
 
+    if plan.speech_windows.is_empty()
+        && diagnostics
+            .iter()
+            .all(|attempt| attempt.non_empty_segments == 0)
+    {
+        return Err(NoSpeech.into());
+    }
     let summary = diagnostics
         .iter()
         .map(AttemptDiagnostics::summary)
         .collect::<Vec<_>>()
         .join(" | ");
-    bail!(
+    Err(gaps::EmptyDecode(format!(
         "whisper returned no subtitle segments after trying beam and greedy decoding. attempt_diagnostics = {summary}"
-    )
+    )).into())
 }
 
 fn build_attempts(
@@ -546,15 +687,42 @@ fn detected_language_attempts(detected_language: &str) -> Vec<AttemptPlan> {
     ]
 }
 
-fn detection_audio(audio: &[f32], sample_rate: usize) -> &[f32] {
-    let sample_count = sample_rate.saturating_mul(LANGUAGE_DETECTION_SECONDS);
-    let end = audio.len().min(sample_count);
-    &audio[..end]
+fn detection_audio(audio: &[f32], sample_rate: usize, speech: &[Range<usize>]) -> Vec<f32> {
+    let limit = sample_rate
+        .saturating_mul(LANGUAGE_DETECTION_SECONDS)
+        .min(audio.len());
+    let mut sample = Vec::with_capacity(limit);
+    let mut last_end = 0;
+    for region in speech {
+        let start = region.start.max(last_end);
+        let end = region.end.min(start.saturating_add(limit - sample.len()));
+        if start < end {
+            sample.extend_from_slice(&audio[start..end]);
+            last_end = end;
+        }
+        if sample.len() == limit {
+            break;
+        }
+    }
+    if sample.is_empty() {
+        // A brief or uniformly quiet recording may have no VAD window.
+        // Centre the sample on audible content even in fixed-window mode.
+        let block = sample_rate.max(1);
+        let loudest = audio
+            .chunks(block)
+            .enumerate()
+            .map(|(i, chunk)| (i * block, chunk.iter().map(|s| s * s).sum::<f32>()))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(0, |(start, _)| start);
+        let start = loudest.saturating_sub(limit / 2).min(audio.len() - limit);
+        sample.extend_from_slice(&audio[start..start + limit]);
+    }
+    sample
 }
 
-fn detect_language(ctx: &WhisperContext, audio: &[f32]) -> Result<String> {
+fn detect_language(ctx: &WhisperContext, audio: &[f32]) -> Result<(String, f32)> {
     if !ctx.is_multilingual() {
-        return Ok("en".to_string());
+        return Ok(("en".to_string(), 1.0));
     }
 
     let threads = num_cpus::get_physical().max(1);
@@ -564,12 +732,12 @@ fn detect_language(ctx: &WhisperContext, audio: &[f32]) -> Result<String> {
     state
         .pcm_to_mel(audio, threads)
         .context("failed to prepare audio for whisper language detection")?;
-    let (lang_id, _) = state
+    let (lang_id, probabilities) = state
         .lang_detect(0, threads)
         .context("failed to auto-detect whisper language")?;
 
     get_lang_str(lang_id)
-        .map(str::to_string)
+        .map(|lang| (lang.to_string(), probabilities[lang_id as usize]))
         .ok_or_else(|| anyhow::anyhow!("whisper returned unknown language id {lang_id}"))
 }
 
@@ -580,9 +748,9 @@ fn transcribe_attempt(
     language: Option<&str>,
     strategy: DecodeStrategy,
     config: &TranscribeConfig,
+    window_plan: &TranscriptionWindowPlan,
 ) -> Result<(Vec<SubtitleCue>, AttemptDiagnostics)> {
-    let window_plan = transcription_windows(audio, sample_rate, config)?;
-    let chunks = window_plan.windows;
+    let chunks = window_plan.windows.as_slice();
     eprintln!(
         "transcribe_segmentation = strategy={} windows={} speech_regions={} speech_threshold={} speech_coverage={:.1}%",
         window_plan.strategy,
@@ -599,6 +767,7 @@ fn transcribe_attempt(
     let mut non_empty_segments = 0usize;
     let mut timed_word_count = 0usize;
     let mut word_timed_windows = 0usize;
+    let mut fallback_windows = 0usize;
 
     for (index, chunk) in chunks.iter().enumerate() {
         if chunks.len() > 1 {
@@ -631,15 +800,16 @@ fn transcribe_attempt(
         segment_count += chunk_diagnostics.segment_count;
         non_empty_segments += chunk_diagnostics.non_empty_segments;
         timed_word_count += chunk_diagnostics.timed_word_count;
-        if chunk_diagnostics.cue_timing == "word" {
-            word_timed_windows += 1;
+        if chunk_diagnostics.non_empty_segments > 0 {
+            word_timed_windows += usize::from(chunk_diagnostics.cue_timing != "segment-fallback");
+            fallback_windows += usize::from(chunk_diagnostics.cue_timing != "word");
         }
-        current_cues.retain_mut(|cue| constrain_cue_to_chunk(cue, index, &chunks, sample_rate));
+        current_cues.retain_mut(|cue| constrain_cue_to_chunk(cue, index, chunks, sample_rate));
         append_boundary_cues(
             &mut cues_with_sources,
             current_cues,
             index,
-            &chunks,
+            chunks,
             sample_rate,
         );
     }
@@ -650,14 +820,12 @@ fn transcribe_attempt(
         media_duration_cs,
         cue_policy(config),
     );
-    let cue_timing = match (word_timed_windows, chunks.len()) {
-        (0, _) => "segment-fallback",
-        (word_timed, total) if word_timed == total => "word",
-        _ => "mixed",
-    };
+    if coverage::noise_annotation(&cues, audio) {
+        return Err(NoSpeech.into());
+    }
+    let cue_timing = timing_label(word_timed_windows, fallback_windows);
     eprintln!(
-        "transcribe_cue_timing = strategy={cue_timing} timed_words={timed_word_count} word_timed_windows={word_timed_windows} fallback_windows={}",
-        chunks.len().saturating_sub(word_timed_windows)
+        "transcribe_cue_timing = strategy={cue_timing} timed_words={timed_word_count} word_timed_windows={word_timed_windows} fallback_windows={fallback_windows}"
     );
 
     Ok((
@@ -726,6 +894,7 @@ fn transcribe_chunk(
 #[derive(Debug)]
 struct TranscriptionWindowPlan {
     windows: Vec<Range<usize>>,
+    speech_windows: Vec<Range<usize>>,
     strategy: &'static str,
     speech_region_count: usize,
     speech_threshold: Option<f32>,
@@ -741,22 +910,23 @@ fn transcription_windows(
     let overlap_seconds = usize::try_from(segmentation.overlap_seconds)
         .context("transcribe overlap duration is too large for this platform")?;
 
+    let options = SpeechWindowOptions {
+        min_speech_ms: usize::try_from(segmentation.min_speech_ms)
+            .context("minimum speech duration is too large for this platform")?,
+        min_silence_ms: usize::try_from(segmentation.min_silence_ms)
+            .context("minimum silence duration is too large for this platform")?,
+        padding_ms: usize::try_from(segmentation.padding_ms)
+            .context("speech padding is too large for this platform")?,
+        max_window_seconds: usize::try_from(segmentation.max_window_seconds)
+            .context("maximum speech window is too large for this platform")?,
+        overlap_seconds,
+    };
+    let speech_plan = speech_windows(audio, sample_rate, options);
     if segmentation.mode == TranscribeSegmentationMode::Speech {
-        let options = SpeechWindowOptions {
-            min_speech_ms: usize::try_from(segmentation.min_speech_ms)
-                .context("minimum speech duration is too large for this platform")?,
-            min_silence_ms: usize::try_from(segmentation.min_silence_ms)
-                .context("minimum silence duration is too large for this platform")?,
-            padding_ms: usize::try_from(segmentation.padding_ms)
-                .context("speech padding is too large for this platform")?,
-            max_window_seconds: usize::try_from(segmentation.max_window_seconds)
-                .context("maximum speech window is too large for this platform")?,
-            overlap_seconds,
-        };
-        let speech_plan = speech_windows(audio, sample_rate, options);
         let speech_coverage = speech_plan.speech_sample_count as f64 / audio.len().max(1) as f64;
         if !speech_plan.windows.is_empty() {
             return Ok(TranscriptionWindowPlan {
+                speech_windows: speech_plan.windows.clone(),
                 windows: speech_plan.windows,
                 strategy: "speech",
                 speech_region_count: speech_plan.speech_region_count,
@@ -769,6 +939,7 @@ fn transcription_windows(
             .context("transcribe chunk duration is too large for this platform")?;
         return Ok(TranscriptionWindowPlan {
             windows: fixed_windows(audio.len(), sample_rate, chunk_seconds, overlap_seconds),
+            speech_windows: Vec::new(),
             strategy: "fixed-fallback",
             speech_region_count: 0,
             speech_threshold: Some(speech_plan.threshold),
@@ -780,6 +951,7 @@ fn transcription_windows(
         .context("transcribe chunk duration is too large for this platform")?;
     Ok(TranscriptionWindowPlan {
         windows: fixed_windows(audio.len(), sample_rate, chunk_seconds, overlap_seconds),
+        speech_windows: speech_plan.windows,
         strategy: "fixed",
         speech_region_count: 0,
         speech_threshold: None,
@@ -852,7 +1024,7 @@ fn append_boundary_cues(
     sample_rate: usize,
 ) {
     for cue in source {
-        let cue_key = boundary_text_key(&cue.text);
+        let cue_key = transcript_text_key(&cue.text);
         if let Some((previous_chunk, previous)) = target.last_mut()
             && *previous_chunk != chunk_index
             && cues_share_source_audio(
@@ -863,7 +1035,7 @@ fn append_boundary_cues(
                 sample_rate,
             )
             && !cue_key.is_empty()
-            && boundary_texts_match(&boundary_text_key(&previous.text), &cue_key)
+            && boundary_texts_match(&transcript_text_key(&previous.text), &cue_key)
             && cue.start_cs <= previous.end_cs.saturating_add(25)
         {
             previous.start_cs = previous.start_cs.min(cue.start_cs);
@@ -895,16 +1067,33 @@ fn cues_share_source_audio(
 }
 
 fn boundary_texts_match(previous: &str, current: &str) -> bool {
-    previous == current
-        || (previous.chars().count().min(current.chars().count()) >= 4
-            && (previous.contains(current) || current.contains(previous)))
-}
-
-fn boundary_text_key(text: &str) -> String {
-    text.chars()
-        .filter(|character| character.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+    if previous == current {
+        return true;
+    }
+    let (short, long) = if previous.len() <= current.len() {
+        (previous, current)
+    } else {
+        (current, previous)
+    };
+    if short.chars().take(4).count() < 4 {
+        return false;
+    }
+    // Permit a whole phrase from the neighbouring window. An amount or word
+    // embedded in a different amount or word is a distinct reading.
+    let complete_edge = |outside: Option<char>, inside: Option<char>| {
+        outside.is_none_or(|c| {
+            c.is_whitespace()
+                || crate::subtitles::is_cjk_character(c)
+                || (c.is_alphabetic() && inside.is_some_and(|edge| !edge.is_alphanumeric()))
+        })
+    };
+    long.match_indices(short).any(|(start, _)| {
+        complete_edge(long[..start].chars().next_back(), short.chars().next())
+            && complete_edge(
+                long[start + short.len()..].chars().next(),
+                short.chars().next_back(),
+            )
+    })
 }
 
 fn cue_policy(config: &TranscribeConfig) -> CuePolicy {
@@ -935,8 +1124,7 @@ fn collect_cues(
     token_eot: i32,
     cue_options: WordCueOptions,
 ) -> Result<(Vec<SubtitleCue>, AttemptDiagnostics)> {
-    let mut segment_cues = Vec::new();
-    let mut timed_words = Vec::new();
+    let mut segments = Vec::new();
     let mut segment_count = 0usize;
     for (index, segment) in state.as_iter().enumerate() {
         segment_count += 1;
@@ -948,41 +1136,36 @@ fn collect_cues(
         if text.is_empty() {
             continue;
         }
-
-        if let Some((start_cs, end_cs)) = clamp_segment_to_chunk(
+        let Some((start_cs, end_cs)) = clamp_segment_to_chunk(
             segment.start_timestamp(),
             segment.end_timestamp(),
             timing.offset_cs,
             timing.duration_cs,
-        ) {
-            segment_cues.push(SubtitleCue {
-                index: index + 1,
-                start_cs,
-                end_cs,
-                text,
-            });
-        }
-
+        ) else {
+            continue;
+        };
+        let mut words = Vec::new();
         collect_segment_timed_words(
             &segment,
             token_eot,
             timing.offset_cs,
             timing.duration_cs,
-            &mut timed_words,
+            &mut words,
         )?;
+        segments.push(TimedSegment {
+            cue: SubtitleCue {
+                index: index + 1,
+                start_cs,
+                end_cs,
+                text,
+            },
+            words,
+        });
     }
-
-    let timed_cues =
-        build_cues_from_timed_words(&timed_words, cue_options.policy, cue_options.pause_split_cs);
-    let word_text_matches = timed_words_match_segments(&timed_words, &segment_cues);
-    let non_empty_segments = segment_cues.len();
-    let (cues, cue_timing) = if !timed_cues.is_empty() && word_text_matches {
-        (timed_cues, "word")
-    } else {
-        (segment_cues, "segment-fallback")
-    };
+    let selected = select_segment_cues(segments, cue_options);
+    let cue_timing = timing_label(selected.word_segments, selected.fallback_segments);
     Ok((
-        cues,
+        selected.cues,
         AttemptDiagnostics {
             language: language.unwrap_or("auto").to_string(),
             decoding_strategy: strategy.label(),
@@ -992,9 +1175,9 @@ fn collect_cues(
             speech_threshold: None,
             speech_coverage: 0.0,
             cue_timing,
-            timed_word_count: timed_words.len(),
+            timed_word_count: selected.word_count,
             segment_count,
-            non_empty_segments,
+            non_empty_segments: selected.word_segments + selected.fallback_segments,
         },
     ))
 }
@@ -1061,6 +1244,49 @@ fn collect_segment_timed_words(
     Ok(())
 }
 
+#[derive(Default)]
+struct SegmentCues {
+    cues: Vec<SubtitleCue>,
+    word_count: usize,
+    word_segments: usize,
+    fallback_segments: usize,
+}
+
+fn select_segment_cues(segments: Vec<TimedSegment>, options: WordCueOptions) -> SegmentCues {
+    let mut selected = SegmentCues::default();
+    for segment in segments {
+        if is_silence_marker(&segment.cue.text) {
+            continue;
+        }
+        selected.word_count += segment.words.len();
+        if !segment.words.is_empty()
+            && timed_words_match_segments(&segment.words, std::slice::from_ref(&segment.cue))
+        {
+            let mut cues =
+                build_cues_from_timed_words(&segment.words, options.policy, options.pause_split_cs);
+            if !cues.is_empty() {
+                for cue in &mut cues {
+                    cue.index = segment.cue.index;
+                }
+                selected.cues.extend(cues);
+                selected.word_segments += 1;
+                continue;
+            }
+        }
+        selected.cues.push(segment.cue);
+        selected.fallback_segments += 1;
+    }
+    selected
+}
+
+fn timing_label(word: usize, fallback: usize) -> &'static str {
+    match (word, fallback) {
+        (0, _) => "segment-fallback",
+        (_, 0) => "word",
+        _ => "mixed",
+    }
+}
+
 fn timed_words_match_segments(words: &[TimedWord], segments: &[SubtitleCue]) -> bool {
     let word_text = transcript_text_key(
         &words
@@ -1086,12 +1312,34 @@ fn transcript_text_key(text: &str) -> String {
     let mut pending_space = false;
     let mut previous_was_ascii_alphanumeric = false;
 
-    for character in text.chars() {
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
         if character.is_whitespace() {
             pending_space = true;
             continue;
         }
-        if !character.is_alphanumeric() {
+        // Ignore ordinary sentence punctuation. Keep signs, currency, percentages,
+        // apostrophes and numeric separators so word timing cannot change meaning.
+        let numeric_separator = matches!(character, '.' | ',' | ':' | '，' | '．' | '：')
+            && characters.peek().is_some_and(|next| next.is_numeric());
+        if !numeric_separator
+            && matches!(
+                character,
+                '.' | ','
+                    | ':'
+                    | ';'
+                    | '!'
+                    | '?'
+                    | '…'
+                    | '。'
+                    | '，'
+                    | '、'
+                    | '：'
+                    | '；'
+                    | '！'
+                    | '？'
+            )
+        {
             continue;
         }
 
@@ -1153,13 +1401,11 @@ fn resolve_language(cli_lang: Option<&str>, config_lang: Option<&str>) -> Result
         return Ok(None);
     }
 
-    if get_lang_id(&raw).is_none() {
-        bail!(
+    let code = get_lang_id(&raw).and_then(get_lang_str).with_context(|| format!(
             "unsupported transcription language `{raw}`; use `auto` or a Whisper language code such as `en`, `zh`, or `ja`"
-        );
-    }
+        ))?;
 
-    Ok(Some(raw))
+    Ok(Some(code.to_owned()))
 }
 
 #[cfg(test)]
@@ -1179,6 +1425,10 @@ mod tests {
     fn cli_language_overrides_config_language() {
         let resolved = resolve_language(Some("zh"), Some("en")).expect("language should resolve");
         assert_eq!(resolved.as_deref(), Some("zh"));
+        assert_eq!(
+            resolve_language(Some("English"), None).unwrap().as_deref(),
+            Some("en")
+        );
     }
 
     #[test]
@@ -1323,11 +1573,12 @@ mod tests {
     }
 
     #[test]
-    fn detection_audio_uses_initial_window() {
-        let audio = vec![0.0; 16_000 * 40];
-        let window = detection_audio(&audio, 16_000);
-
-        assert_eq!(window.len(), 16_000 * 30);
+    fn language_detection_skips_silence_and_uses_each_speech_sample_once() {
+        let mut audio = vec![0.0; 100 * 80];
+        audio[3500..7500].fill(0.4);
+        let window = detection_audio(&audio, 100, &[3500..4800, 4700..7500]);
+        assert_eq!(window, vec![0.4; 3000]);
+        assert!(detection_audio(&audio, 100, &[]).contains(&0.4));
     }
 
     #[test]
@@ -1575,6 +1826,91 @@ mod tests {
         assert_ne!(
             transcript_text_key("Hello world"),
             transcript_text_key("Helloworld")
+        );
+    }
+
+    #[test]
+    fn timed_text_integrity_preserves_meaningful_numbers_and_symbols() {
+        for (spoken, mistimed) in [
+            ("−12.5%", "125"),
+            ("-5", "5"),
+            ("+5", "5"),
+            (".5", "5"),
+            ("3.14", "314"),
+            ("10,000", "10000"),
+            ("18:30", "1830"),
+            ("$35", "35"),
+            ("£35", "€35"),
+            ("25%", "25"),
+            ("don't", "dont"),
+            ("+１２．５％", "１２５"),
+        ] {
+            assert_ne!(
+                transcript_text_key(spoken),
+                transcript_text_key(mistimed),
+                "{spoken}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_windows_distinguish_conflicting_amounts_and_whole_phrases() {
+        let matches =
+            |a, b| super::boundary_texts_match(&transcript_text_key(a), &transcript_text_key(b));
+        assert!(!matches("−12.5%", "125"));
+        assert!(!matches("Growth was −3500", "3500"));
+        assert!(!matches("3500%", "3500"));
+        assert!(!matches("$3500", "3500"));
+        assert!(!matches("15000", "5000"));
+        assert!(matches("The total is $3500", "$3500"));
+        assert!(matches("She is arriving soon.", "arriving soon"));
+    }
+
+    #[test]
+    fn timing_falls_back_only_for_the_segment_with_mismatched_text() {
+        use super::{WordCueOptions, cue_policy, select_segment_cues, timing_label};
+        use crate::subtitles::TimedSegment;
+        let segment = |start, end, text: &str, word_start, word_end, timed: &str| TimedSegment {
+            cue: SubtitleCue {
+                index: 1,
+                start_cs: start,
+                end_cs: end,
+                text: text.into(),
+            },
+            words: vec![TimedWord {
+                start_cs: word_start,
+                end_cs: word_end,
+                text: timed.into(),
+            }],
+        };
+        let segments = vec![
+            segment(0, 400, "Hello.", 120, 300, " Hello."),
+            segment(500, 650, "[BLANK_AUDIO]", 510, 550, "[BLANK_AUDIO]"),
+            segment(700, 900, "−12.5%", 725, 780, " 125"),
+            segment(1100, 1300, "Bye.", 1150, 1200, " Bye."),
+        ];
+        let options = WordCueOptions {
+            policy: cue_policy(&default_config().unwrap().transcribe),
+            pause_split_cs: 50,
+        };
+        let selected = select_segment_cues(segments, options);
+        assert_eq!(
+            timing_label(selected.word_segments, selected.fallback_segments),
+            "mixed"
+        );
+        assert_eq!(selected.word_count, 3);
+        let actual: Vec<_> = selected
+            .cues
+            .iter()
+            .map(|cue| (cue.start_cs, cue.end_cs, cue.text.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (120, 300, "Hello."),
+                (700, 900, "−12.5%"),
+                (1150, 1200, "Bye.")
+            ]
         );
     }
 }

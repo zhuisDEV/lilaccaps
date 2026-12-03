@@ -60,6 +60,8 @@ pub struct TranscribeConfig {
     pub engine: TranscribeEngine,
     #[serde(default = "default_transcribe_language")]
     pub language: String,
+    #[serde(default = "default_level_quiet_audio")]
+    pub level_quiet_audio: bool,
     #[serde(default)]
     pub segmentation: TranscribeSegmentationConfig,
     #[serde(default)]
@@ -124,6 +126,10 @@ pub struct TranscribeCueConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscribeCleanupConfig {
     #[serde(default)]
+    pub codex_home: Option<PathBuf>,
+    #[serde(default)]
+    pub batch: CaptionBatchConfig,
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_transcribe_cleanup_command")]
     pub command: String,
@@ -131,6 +137,29 @@ pub struct TranscribeCleanupConfig {
     pub model: String,
     #[serde(default = "default_transcribe_cleanup_reasoning_effort")]
     pub reasoning_effort: String,
+}
+
+/// Bounded caption review work; both stages use the same configuration contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptionBatchConfig {
+    pub max_cues: usize,
+    pub max_characters: usize,
+    pub concurrency: usize,
+    pub max_requests: usize,
+    pub checkpoint: bool,
+}
+
+impl Default for CaptionBatchConfig {
+    fn default() -> Self {
+        Self {
+            max_cues: 64,
+            max_characters: 8_000,
+            concurrency: 2,
+            max_requests: 1_024,
+            checkpoint: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +188,10 @@ pub struct BurninConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranslateConfig {
+    #[serde(default)]
+    pub codex_home: Option<PathBuf>,
+    #[serde(default)]
+    pub batch: CaptionBatchConfig,
     #[serde(default = "default_transcribe_cleanup_command")]
     pub command: String,
     #[serde(default = "default_translate_reasoning_effort")]
@@ -267,6 +300,7 @@ pub fn default_config() -> Result<Config> {
         transcribe: TranscribeConfig {
             engine: TranscribeEngine::default(),
             language: default_transcribe_language(),
+            level_quiet_audio: default_level_quiet_audio(),
             segmentation: TranscribeSegmentationConfig::default(),
             cues: TranscribeCueConfig::default(),
             cleanup: TranscribeCleanupConfig::default(),
@@ -294,6 +328,10 @@ pub fn default_runtime_home() -> Result<PathBuf> {
 
 pub fn default_transcribe_language() -> String {
     "auto".to_string()
+}
+
+fn default_level_quiet_audio() -> bool {
+    true
 }
 
 pub fn default_transcribe_chunk_seconds() -> u64 {
@@ -449,6 +487,8 @@ impl Default for TranscribeCueConfig {
 impl Default for TranscribeCleanupConfig {
     fn default() -> Self {
         Self {
+            codex_home: None,
+            batch: CaptionBatchConfig::default(),
             enabled: false,
             command: default_transcribe_cleanup_command(),
             model: default_transcribe_cleanup_model(),
@@ -474,6 +514,8 @@ pub fn default_translate_reasoning_effort() -> String {
 impl Default for TranslateConfig {
     fn default() -> Self {
         Self {
+            codex_home: None,
+            batch: CaptionBatchConfig::default(),
             command: default_transcribe_cleanup_command(),
             reasoning_effort: default_translate_reasoning_effort(),
             model: default_translate_model(),
@@ -529,6 +571,30 @@ fn migrate_managed_defaults(config: &mut Config) -> bool {
 }
 
 fn resolve_config_paths(config: &mut Config) -> Result<()> {
+    for (command, home, section) in [
+        (
+            &mut config.transcribe.cleanup.command,
+            &mut config.transcribe.cleanup.codex_home,
+            "transcribe.cleanup",
+        ),
+        (
+            &mut config.translate.command,
+            &mut config.translate.codex_home,
+            "translate",
+        ),
+    ] {
+        if command == "~" || command.starts_with("~/") {
+            *command = expand_home(Path::new(command))?
+                .to_string_lossy()
+                .into_owned();
+        }
+        if let Some(home) = home {
+            *home = expand_home(home)?;
+            if !home.is_absolute() {
+                anyhow::bail!("{section}.codex_home must be an absolute path or start with `~`");
+            }
+        }
+    }
     config.runtime.home = expand_home(&config.runtime.home)?;
     config.agent.skill_path = expand_home(&config.agent.skill_path)?;
     if let Some(model_path) = config.transcribe.model.path.as_mut() {
@@ -658,6 +724,44 @@ mod tests {
         Config, default_config, default_config_path, default_runtime_home, expand_home,
         load_config, migrate_managed_defaults, resolve_config_paths, validate_transcribe_config,
     };
+
+    #[test]
+    fn caption_profiles_and_batch_settings_remain_backwards_compatible() {
+        let mut config = default_config().unwrap();
+        assert!(config.translate.codex_home.is_none());
+        assert!(config.transcribe.cleanup.codex_home.is_none());
+        assert_eq!(config.translate.batch.max_cues, 64);
+        assert_eq!(config.translate.batch.max_characters, 8_000);
+        assert_eq!(config.translate.batch.concurrency, 2);
+        assert_eq!(config.translate.batch.max_requests, 1_024);
+        assert!(config.translate.batch.checkpoint);
+        let partial: super::TranslateConfig =
+            toml::from_str("codex_home = '~/caption-profile'\n[batch]\nconcurrency = 1\n").unwrap();
+        assert_eq!(partial.batch.concurrency, 1);
+        assert_eq!(partial.batch.max_characters, 8_000);
+        config.translate = partial;
+        config.transcribe.cleanup.codex_home = Some("~/source-profile".into());
+        config.translate.command = "~/bin/codex".into();
+        resolve_config_paths(&mut config).unwrap();
+        assert_eq!(
+            config.translate.codex_home,
+            Some(expand_home(Path::new("~/caption-profile")).unwrap())
+        );
+        assert_eq!(
+            config.transcribe.cleanup.codex_home,
+            Some(expand_home(Path::new("~/source-profile")).unwrap())
+        );
+        assert_eq!(
+            config.translate.command,
+            expand_home(Path::new("~/bin/codex"))
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        config.translate.codex_home = Some("relative-profile".into());
+        let error = resolve_config_paths(&mut config).unwrap_err();
+        assert!(error.to_string().contains("translate.codex_home"));
+    }
 
     #[test]
     fn explicit_missing_config_never_falls_back_to_defaults() {
