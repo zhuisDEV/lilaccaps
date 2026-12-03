@@ -38,7 +38,7 @@ Run the main checks before opening a pull request:
 cargo fmt --all --check
 uvx ruff format --check python
 uvx ruff check python
-uvx ty check python
+uvx ty@1.0.0 check python
 python3 -m unittest discover -s python
 uv run --script python/faster_whisper_helper.py --audio python/faster_whisper_helper.py --model large-v3-turbo --download-root /tmp/lilaccaps-model-check --check
 shellcheck install.sh
