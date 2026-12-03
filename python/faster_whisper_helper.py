@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from faster_whisper import WhisperModel  # ty: ignore[unresolved-import]
-    from faster_whisper.transcribe import (  # ty: ignore[unresolved-import]
+    from faster_whisper import WhisperModel  # ty: ignore[import-not-found]
+    from faster_whisper.transcribe import (  # ty: ignore[import-not-found]
         Segment,
         TranscriptionInfo,
     )
@@ -203,9 +203,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    from ctranslate2 import set_random_seed  # ty: ignore[unresolved-import]
-    from faster_whisper import WhisperModel  # ty: ignore[unresolved-import]
-    from faster_whisper.audio import decode_audio  # ty: ignore[unresolved-import]
+    from ctranslate2 import set_random_seed  # ty: ignore[import-not-found]
+    from faster_whisper import WhisperModel  # ty: ignore[import-not-found]
+    from faster_whisper.audio import decode_audio  # ty: ignore[import-not-found]
 
     args = parse_args()
     if args.check:
