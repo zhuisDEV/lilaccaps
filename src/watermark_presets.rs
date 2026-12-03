@@ -806,7 +806,9 @@ mod tests {
             "external.{}",
             original_font.extension().unwrap().to_str().unwrap()
         ));
-        fs::copy(&original_font, &font_copy).unwrap();
+        // The fixture needs font bytes, not macOS extended attributes; copying
+        // system-font metadata can fail on APFS even when the bytes are readable.
+        fs::write(&font_copy, fs::read(&original_font).unwrap()).unwrap();
         let mut style = style();
         style.font = Some(font_copy.to_string_lossy().into_owned());
         let preset = save(root.path(), "lilac", &text(), &style).unwrap();

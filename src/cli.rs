@@ -249,7 +249,7 @@ pub struct WorkflowArgs {
 #[derive(Debug, Clone, Subcommand)]
 pub enum WorkflowCommand {
     /// Prepare reviewed subtitles and stop for review; never renders implicitly
-    Start(WorkflowStartArgs),
+    Start(Box<WorkflowStartArgs>),
     /// Continue missing stages, or translate again after source captions were edited
     Resume(WorkflowProjectArgs),
     /// Show files, review issues, and the next action
@@ -288,6 +288,19 @@ pub struct WorkflowStartArgs {
         help = "Text file with names, terminology and context for the caption agent"
     )]
     pub context_file: Option<PathBuf>,
+    #[arg(long, help = "Additional context for source review only")]
+    pub source_context_file: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Additional terminology or style guidance for translation only"
+    )]
+    pub translation_context_file: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "subs",
+        help = "Use the supplied, already reviewed SRT without a source agent pass"
+    )]
+    pub subs_reviewed: bool,
     #[arg(long, help = "Saved watermark name to copy into this project")]
     pub watermark: Option<String>,
 }
@@ -306,6 +319,12 @@ pub struct WorkflowProjectArgs {
         help = "Import this SRT after a zero-cue ASR result or when a legacy raw input is missing"
     )]
     pub subs: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "subs",
+        help = "Use the supplied, already reviewed SRT without a source agent pass"
+    )]
+    pub subs_reviewed: bool,
     #[arg(
         long,
         help = "Retry ASR after a zero-cue ASR result or select ASR for a missing legacy input"

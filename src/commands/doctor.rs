@@ -16,7 +16,7 @@ pub fn run(args: DoctorArgs) -> Result<()> {
         report = collect_doctor_report_for_config(&loaded.config);
     }
 
-    let runtime_health = detect_runtime_health(&loaded.paths, &loaded.config);
+    let runtime_health = detect_runtime_health(&loaded.paths, &loaded.config, &report);
 
     println!("command = doctor");
     println!("fix_requested = {}", args.fix);
@@ -51,7 +51,45 @@ pub fn run(args: DoctorArgs) -> Result<()> {
         "transcription_engine_ready = {}",
         runtime_health.transcription_engine_ready
     );
+    println!("cleanup_enabled = {}", runtime_health.cleanup_enabled);
     println!("cleanup_ready = {}", runtime_health.cleanup_ready);
+    println!(
+        "source_review_ready = {}",
+        runtime_health.source_review_ready
+    );
+    println!("translation_ready = {}", runtime_health.translation_ready);
+    println!("render_ready = {}", runtime_health.render_ready);
+    println!(
+        "translated_workflow_ready = {}",
+        runtime_health.translated_workflow_ready
+    );
+    println!("caption_model_access_verified = false");
+    println!(
+        "source_review.command = {}",
+        loaded.config.transcribe.cleanup.command
+    );
+    println!(
+        "source_review.codex_home = {}",
+        loaded
+            .config
+            .transcribe
+            .cleanup
+            .codex_home
+            .as_deref()
+            .map(|home| home.display().to_string())
+            .unwrap_or_else(|| "inherited/default".to_string())
+    );
+    println!("translation.command = {}", loaded.config.translate.command);
+    println!(
+        "translation.codex_home = {}",
+        loaded
+            .config
+            .translate
+            .codex_home
+            .as_deref()
+            .map(|home| home.display().to_string())
+            .unwrap_or_else(|| "inherited/default".to_string())
+    );
     println!(
         "fallback_renderer_ready = {}",
         runtime_health.fallback_renderer_ready

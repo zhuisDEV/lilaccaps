@@ -2,7 +2,7 @@
 # requires-python = ">=3.10,<3.14"
 # dependencies = [
 #   "faster-whisper==1.2.1",
-#   "av<19",  # faster-whisper 1.2.1 calls av.open(metadata_errors=...).
+#   "av==16.0.1",
 # ]
 # ///
 
@@ -11,10 +11,12 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import platform
 import sys
 import wave
 from collections import deque
 from collections.abc import Iterable
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -192,32 +194,55 @@ def second_listens(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--audio", type=Path, required=True)
+    parser.add_argument("--audio", type=Path)
     parser.add_argument("--levelled-audio", type=Path)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--download-root", type=Path, required=True)
+    parser.add_argument("--model")
+    parser.add_argument("--download-root", type=Path)
     parser.add_argument("--language")
     parser.add_argument("--second-listen", action="store_true")
     parser.add_argument("--check", action="store_true")
     return parser.parse_args()
 
 
-def main() -> None:
-    from ctranslate2 import set_random_seed  # ty: ignore[import-not-found]
-    from faster_whisper import WhisperModel  # ty: ignore[import-not-found]
+def check_decoder(audio: Path | None = None) -> dict[str, Any]:
     from faster_whisper.audio import decode_audio  # ty: ignore[import-not-found]
 
+    # Exercise the actual PyAV decoding path, not merely an import. This fixture
+    # needs neither a Whisper model nor network access. An explicit audio path
+    # allows CI to prove a broken decoder/input is reported as a failure.
+    fixture = io.BytesIO()
+    with wave.open(fixture, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 1600)
+    fixture.seek(0)
+    decoded = decode_audio(
+        str(audio) if audio is not None else fixture, sampling_rate=16000
+    )
+    if len(decoded) == 0 or (audio is None and len(decoded) != 1600):
+        raise RuntimeError(f"decoder fixture returned {len(decoded)} samples")
+    return {
+        "status": "decoder-ok",
+        "python": platform.python_version(),
+        "executable": sys.executable,
+        "faster_whisper": version("faster-whisper"),
+        "av": version("av"),
+        "ctranslate2": version("ctranslate2"),
+        "decoded_samples": len(decoded),
+    }
+
+
+def main() -> None:
     args = parse_args()
     if args.check:
-        sample = io.BytesIO()
-        with wave.open(sample, "wb") as wav:
-            wav.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
-            wav.writeframes(bytes(320 * 2))
-        sample.seek(0)
-        if len(decode_audio(sample)) != 320:
-            raise RuntimeError("faster-whisper could not decode a mono PCM test signal")
-        print(json.dumps({"status": "ok", "faster_whisper": "1.2.1"}))
+        print(json.dumps(check_decoder(args.audio)))
         return
+    if args.audio is None or args.model is None or args.download_root is None:
+        raise SystemExit("transcription requires --audio, --model and --download-root")
+
+    from ctranslate2 import set_random_seed  # ty: ignore[import-not-found]
+    from faster_whisper import WhisperModel  # ty: ignore[import-not-found]
 
     args.download_root.mkdir(parents=True, exist_ok=True)
     # CTranslate2 seeds each worker's generator on first use. Seed before
@@ -274,7 +299,6 @@ def main() -> None:
                 if args.second_listen
                 else [],
                 "segments": output_segments,
-                "words": output_words,
             },
             ensure_ascii=False,
         )

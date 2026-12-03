@@ -37,3 +37,44 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+/// Stand in for the script runner, retaining the packaged script/lock contract.
+#[cfg(unix)]
+#[allow(dead_code)] // Integration test crates import this module independently.
+pub fn mock_uv(path: &std::path::Path, transcribe_body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let sync_report =
+        serde_json::json!({"sync":{"environment":{"python":{"path":path}}}}).to_string();
+    let script = [r#"#!/bin/sh
+set -eu
+check_decoder() {
+    echo '{"status":"decoder-ok","python":"3.13.1","faster_whisper":"1.2.1","av":"16.0.1","ctranslate2":"4.8.5","decoded_samples":1600}'
+}
+if [ "$1" = -I ]; then
+    [ "$2" = -B ] && [ "$4" = --check ] || exit 2
+    check_decoder
+    exit 0
+fi
+if [ "$1" = --version ]; then echo 'uv fixture'; exit 0; fi
+mode=$1
+case " $* " in *" --locked "*) ;; *) exit 2 ;; esac
+while [ "$1" != --script ]; do shift; done
+shift
+LILACCAPS_FIXTURE_HELPER=$1
+export LILACCAPS_FIXTURE_HELPER
+test -f "$1" && test -f "$1.lock" || exit 2
+shift
+if [ "$mode" = sync ]; then
+    cat <<'EOF'
+FIXTURE_SYNC_REPORT
+EOF
+    exit 0
+fi
+if [ "${1:-}" = --check ]; then
+    check_decoder
+    exit 0
+fi
+"#, transcribe_body].concat().replace("FIXTURE_SYNC_REPORT", &sync_report);
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}

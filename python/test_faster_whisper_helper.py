@@ -242,4 +242,6 @@ class InputSelectionTest(unittest.TestCase):
                 self.assertEqual(
                     result["duration_after_vad"], 10 if expected == raw_path else 11
                 )
-                listen.assert_called_once_with(model, expected, "en", result["words"])
+                listen.assert_called_once_with(
+                    model, expected, "en", result["segments"][0]["words"]
+                )

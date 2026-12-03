@@ -29,8 +29,12 @@ should describe checks you actually performed. Acceptance does not claim that an
 audio or that every phrase is correct.
 
 - `--subs existing.srt` starts from existing source captions and skips ASR.
+- Add `--subs-reviewed` when those source captions have already been reviewed. This skips the
+  source agent pass. A requested translation still goes through generation and verification.
 - `--context-file glossary.txt` supplies names, terminology and context (at most 32,000 characters
   and 64 KiB). This text goes to Codex together with the captions.
+- Use `--source-context-file` for source-only guidance and `--translation-context-file` for
+  target-language instructions. Each stage receives its own context plus the shared glossary.
 - `--to` is optional. With a target, only that translated SRT is selected for rendering; otherwise
   the reviewed source is selected. Standalone `translate` still supports multilingual output.
 - The example uses your configured transcription engine. Add `--engine faster-whisper --model large-v3-turbo`
@@ -40,7 +44,7 @@ audio or that every phrase is correct.
   edits stay on disk. Editing a target's timing requires keeping it aligned with the source.
   Use `resume --review-source` for a new source agent pass, or `resume --retranslate` to retry
   translation after adjusting a project's model settings; both keep prior revisions.
-- Review executables, runtime storage and custom ASR model paths come from your local settings.
+- Review executables, Codex profiles, batch limits, runtime storage and custom ASR model paths come from your local settings.
   If you started with a custom config, pass the same trusted file with `--config-path` when
   resuming or rendering. The project snapshot supplies caption settings such as language and model ID.
 - If an older project reports `input_required`, use `workflow resume <project> --subs original.srt`
@@ -93,6 +97,34 @@ neighbouring cues and joined source utterances. A separate verification pass che
 meaning, comparison direction, negation, numbers, names and sentence continuations. Invalid structured
 responses retry and split into smaller batches; execution, authentication and timeout failures stop
 immediately. Completed workflow stages remain resumable.
+
+Each review stage can reuse validated batches after an interruption. A stage normally runs two
+batches concurrently. Its request budget covers both generation and verification. Progress reports
+include completed cues, requests, retries and cache hits. To repeat an entire pass, use
+`workflow resume --review-source` or `--retranslate` with the project path.
+
+If the source reviewer or translator uses a different Codex login from the calling agent, set
+`codex_home` for that stage. It selects an existing profile for the child process. For example,
+these settings select the same profile for both stages and limit translation to one worker.
+
+```toml
+[transcribe.cleanup]
+codex_home = "~/.codex"
+
+[translate]
+codex_home = "~/.codex"
+
+[translate.batch]
+max_cues = 64
+max_characters = 8000
+concurrency = 1
+max_requests = 1024
+checkpoint = true
+```
+
+`[transcribe.cleanup.batch]` accepts the same fields. Checkpoints contain caption text and live
+under the local runtime. Changes to caption content, relevant context, model or instructions can
+require fresh batches. Check `review.md` and the selected revision before accepting.
 
 Review keeps the raw wording, unresolved findings and glossary across revisions. The bilingual
 reviewer sees source uncertainties and any alternative wording from a local second listen.
@@ -160,7 +192,8 @@ The command model stays explicit:
 
 Caption projects, translation and optional transcription cleanup use an authenticated `codex`
 CLI supporting `--ignore-user-config`. Check the existing ChatGPT login with `codex login status`.
-The optional faster-whisper engine uses `uv` to create its pinned helper environment on demand.
+The optional faster-whisper engine uses an existing `uv` and compatible Python 3.10–3.13 to
+provision its locked helper environment on demand.
 
 For native `burnin` rendering, prefer an `ffmpeg` build that includes the `subtitles` or
 `ass` filters through `libass`. On macOS with Homebrew, `ffmpeg-full` is the reliable option.
@@ -247,6 +280,9 @@ After installation, `lilaccaps status` reports:
 - build/update readiness (`cargo_available`, `cmake_available`, `build_ready`)
 - fallback renderer readiness (`magick_available`, `fallback_renderer_ready`)
 - optional engine readiness (`uv_available`, `transcription_engine_ready`)
+- readiness of source review, translation and rendering (`source_review_ready`, `translation_ready`,
+  `render_ready`). Agent checks inspect CLI capabilities and the selected login. Model access
+  requires an actual review or translation request.
 - optional cleanup readiness (`codex_available`, `cleanup_ready`)
 - fixability (`brew_packages`, `can_fix_with_brew`)
 - dependency probe status, resolved executable path, detected version, and startup error
@@ -271,6 +307,9 @@ Check the first line of `lilaccaps --version` for the installed version. It read
 for this release. Version checks can also report a newer release when GitHub is reachable.
 Setup refreshes generated skill and manual files and preserves local edits. Projects created
 with earlier releases can be reopened with `lilaccaps workflow status <project> --json`.
+This includes projects from `1.0.2-dev` with reviewed imports, separate stage contexts and
+saved acceptance. For a project started with a custom profile or runtime, supply the original
+trusted `--config-path` when resuming or rendering.
 
 On Linux, an updater through v1.0.0 can replace the binary and then report
 `failed to resolve the installed executable`. If the new version is present, run
@@ -461,8 +500,9 @@ segmentation. For higher transcription quality, select faster-whisper with `larg
 lilaccaps transcribe input.mp4 --engine faster-whisper --model large-v3-turbo --lang zh
 ```
 
-Transcription and dependency checks reuse one `uv` environment for the embedded PEP 723
-faster-whisper helper. Its model is downloaded into
+The embedded PEP 723 helper ships with a dependency lock. Transcription reuses its `uv`
+environment. After provisioning, readiness checks decode a short local audio fixture offline.
+The first transcription downloads the model into
 `$LILACCAPS_HOME/models/faster-whisper` on first use. It enables faster-whisper word timestamps and
 Silero VAD, reports `segmentation_strategy = silero-vad`, and feeds the same deterministic cue
 builder and QA path as `whisper-rs`. Selecting `--engine faster-whisper` without `--model`

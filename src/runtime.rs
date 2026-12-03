@@ -77,14 +77,6 @@ pub const UV_DEPENDENCY: CommandDependency = CommandDependency {
     version_args: &["--version"],
 };
 
-pub const CODEX_DEPENDENCY: CommandDependency = CommandDependency {
-    name: "codex",
-    purpose: "run optional text-only subtitle cleanup",
-    install_hint: "Install and authenticate the Codex CLI, then rerun lilaccaps doctor",
-    brew_package: None,
-    version_args: &["--version"],
-};
-
 const BREW_DEPENDENCY: CommandDependency = CommandDependency {
     name: "brew",
     purpose: "install missing lilaccaps prerequisites automatically",
@@ -118,7 +110,12 @@ pub struct RuntimeHealth {
     pub uv_available: bool,
     pub codex_available: bool,
     pub transcription_engine_ready: bool,
+    pub cleanup_enabled: bool,
     pub cleanup_ready: bool,
+    pub source_review_ready: bool,
+    pub translation_ready: bool,
+    pub render_ready: bool,
+    pub translated_workflow_ready: bool,
     pub build_ready: bool,
     pub fallback_renderer_ready: bool,
     pub model_ready: bool,
@@ -138,6 +135,7 @@ pub struct DependencyStatus {
 #[derive(Debug, Clone)]
 pub struct DoctorReport {
     pub statuses: Vec<DependencyStatus>,
+    decoder_ready: bool,
     pub missing_commands: Vec<String>,
     pub advisories: Vec<String>,
     pub brew_packages: Vec<String>,
@@ -447,7 +445,14 @@ pub fn ensure_runtime_marker(runtime_home: &Path, config_path: &Path) -> Result<
         if default_runtime
             && matches!(
                 entry.file_name().to_str(),
-                Some("tmp" | "models" | "watermarks" | "bootstrap.md")
+                Some(
+                    "tmp"
+                        | "models"
+                        | "watermarks"
+                        | "bootstrap.md"
+                        | "helpers"
+                        | "caption-checkpoints"
+                )
             )
         {
             legacy_default = true;
@@ -623,7 +628,13 @@ pub fn remove_runtime_files(
     skill_path: &Path,
 ) -> Result<()> {
     let manual_path = skill_path.with_file_name("README.md");
-    for name in ["models", "tmp", "watermarks"] {
+    for name in [
+        "models",
+        "tmp",
+        "watermarks",
+        "helpers",
+        "caption-checkpoints",
+    ] {
         let path = directory.join(name);
         let metadata = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -691,39 +702,52 @@ pub fn command_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-pub fn ensure_cleanup_command(command: &str) -> Result<()> {
-    cleanup_command_health(command).map_err(anyhow::Error::msg)
-}
-
-fn cleanup_command_ready(command: &str) -> bool {
-    cleanup_command_health(command).is_ok()
-}
-
-fn cleanup_command_health(command: &str) -> std::result::Result<(), String> {
-    let Some(path) = command_path(command) else {
-        return Err(format!(
-            "cleanup command `{command}` was not found; install Codex CLI or update transcribe.cleanup.command"
-        ));
+fn caption_agent_status(config: &Config, translation: bool) -> DependencyStatus {
+    let (section, command, home, validation) = if translation {
+        (
+            "translate",
+            config.translate.command.as_str(),
+            config.translate.codex_home.as_deref(),
+            crate::translate::validate_config(&config.translate),
+        )
+    } else {
+        (
+            "transcribe.cleanup",
+            config.transcribe.cleanup.command.as_str(),
+            config.transcribe.cleanup.codex_home.as_deref(),
+            crate::translate::validate_agent_config(
+                &config.transcribe.cleanup.command,
+                &config.transcribe.cleanup.model,
+                &config.transcribe.cleanup.reasoning_effort,
+                "transcribe.cleanup",
+            ),
+        )
     };
-    let output = Command::new(&path)
-        .arg("--version")
-        .output()
-        .map_err(|error| {
-            format!(
-                "cleanup command `{}` could not start: {error}",
-                path.display()
-            )
-        })?;
-    if output.status.success() {
-        return Ok(());
+    let result =
+        validation.and_then(|()| crate::translate::preflight_agent(command, home, section));
+    let path = command_path(command);
+    DependencyStatus {
+        dependency: CommandDependency {
+            name: if translation {
+                "translation"
+            } else {
+                "source_review"
+            },
+            purpose: if translation {
+                "translate and independently verify captions"
+            } else {
+                "review source captions before translation"
+            },
+            install_hint: "Check the configured Codex command, its required flags and selected ChatGPT login",
+            brew_package: None,
+            version_args: &[],
+        },
+        available: path.is_some(),
+        healthy: result.is_ok(),
+        path,
+        version: None,
+        error: result.err().map(|error| error.to_string()),
     }
-    let detail = first_output_line(&output.stderr)
-        .or_else(|| first_output_line(&output.stdout))
-        .unwrap_or_else(|| format!("exited with status {}", output.status));
-    Err(format!(
-        "cleanup command `{}` failed its health check: {detail}",
-        path.display()
-    ))
 }
 
 pub fn ensure_dependency(dep: CommandDependency) -> Result<()> {
@@ -863,6 +887,7 @@ pub fn collect_doctor_report() -> DoctorReport {
 
     DoctorReport {
         statuses,
+        decoder_ready: false,
         missing_commands,
         advisories,
         brew_packages,
@@ -872,46 +897,40 @@ pub fn collect_doctor_report() -> DoctorReport {
 
 pub fn collect_doctor_report_for_config(config: &Config) -> DoctorReport {
     let mut report = collect_doctor_report();
-    let optional = [UV_DEPENDENCY, CODEX_DEPENDENCY];
-    for dependency in optional {
-        let status = probe_dependency(dependency);
-        let required = match dependency.name {
-            "uv" => config.transcribe.engine == TranscribeEngine::FasterWhisper,
-            "codex" => {
-                config.transcribe.cleanup.enabled && config.transcribe.cleanup.command == "codex"
+    let uv = probe_dependency(UV_DEPENDENCY);
+    if config.transcribe.engine == TranscribeEngine::FasterWhisper {
+        if !uv.healthy {
+            report.missing_commands.push("uv".to_string());
+            report
+                .advisories
+                .push("faster-whisper requires a working uv executable on PATH".to_string());
+            if !report.brew_packages.iter().any(|package| package == "uv") {
+                report.brew_packages.push("uv".to_string());
             }
-            _ => false,
-        };
-        if required && !status.healthy {
-            report.missing_commands.push(dependency.name.to_string());
-            report.advisories.push(if let Some(error) = &status.error {
-                format!(
-                    "{} was found but failed its health check: {}. {}",
-                    dependency.name, error, dependency.install_hint
-                )
-            } else {
-                format!(
-                    "{} is required to {} but was not found on PATH. {}",
-                    dependency.name, dependency.purpose, dependency.install_hint
-                )
-            });
-            if let Some(package) = dependency.brew_package
-                && !report.brew_packages.iter().any(|item| item == package)
-            {
-                report.brew_packages.push(package.to_string());
+        }
+        let decoder = crate::faster_whisper::dependency_ready(&config.runtime.home);
+        report.decoder_ready = decoder.is_ok();
+        if let Err(error) = decoder {
+            report
+                .advisories
+                .push(format!("local ASR dependencies are not ready: {error}"));
+        }
+    }
+    report.statuses.push(uv);
+    for translation in [false, true] {
+        let status = caption_agent_status(config, translation);
+        if let Some(error) = &status.error {
+            report.advisories.push(error.clone());
+            // Optional agent capabilities must not prevent a local-only install.
+            if !translation && config.transcribe.cleanup.enabled {
+                report
+                    .missing_commands
+                    .push(status.dependency.name.to_string());
             }
         }
         report.statuses.push(status);
     }
-    if config.transcribe.cleanup.enabled
-        && config.transcribe.cleanup.command != "codex"
-        && let Err(error) = cleanup_command_health(&config.transcribe.cleanup.command)
-    {
-        report
-            .missing_commands
-            .push(config.transcribe.cleanup.command.clone());
-        report.advisories.push(error);
-    }
+    report.advisories.push("Caption readiness checks CLI capabilities and selected ChatGPT login only; model access and token freshness are not verified without an explicit model smoke request".to_string());
     report.can_fix_with_brew = cfg!(target_os = "macos")
         && command_exists(BREW_DEPENDENCY.name)
         && !report.brew_packages.is_empty();
@@ -1030,16 +1049,26 @@ fn relink_ffmpeg_full_if_installed() -> Result<()> {
     )
 }
 
-pub fn detect_runtime_health(paths: &ConfigPaths, config: &Config) -> RuntimeHealth {
+pub fn detect_runtime_health(
+    paths: &ConfigPaths,
+    config: &Config,
+    report: &DoctorReport,
+) -> RuntimeHealth {
     let install_path = install_binary_path().ok();
     let installed = install_path.as_ref().is_some_and(|path| path.exists());
-    let cargo_available = probe_dependency(CARGO_DEPENDENCY).healthy;
-    let ffmpeg_available = probe_dependency(FFMPEG_DEPENDENCY).healthy;
-    let ffprobe_available = probe_dependency(FFPROBE_DEPENDENCY).healthy;
-    let cmake_available = probe_dependency(CMAKE_DEPENDENCY).healthy;
-    let magick_available = probe_dependency(MAGICK_DEPENDENCY).healthy;
-    let uv_available = probe_dependency(UV_DEPENDENCY).healthy;
-    let codex_available = probe_dependency(CODEX_DEPENDENCY).healthy;
+    let status = |name: &str| report.statuses.iter().find(|s| s.dependency.name == name);
+    let healthy = |name: &str| status(name).is_some_and(|s| s.healthy);
+    let cargo_available = healthy("cargo");
+    let ffmpeg_available = healthy("ffmpeg");
+    let ffprobe_available = healthy("ffprobe");
+    let cmake_available = healthy("cmake");
+    let magick_available = healthy("magick");
+    let uv_available = healthy("uv");
+    let source_review_ready = healthy("source_review");
+    let translation_ready = healthy("translation");
+    let codex_available = ["source_review", "translation"]
+        .iter()
+        .all(|name| status(name).is_some_and(|s| s.available));
     let model_path = crate::model::resolved_model_path(paths, config).ok();
     let model_ready = model_path
         .as_ref()
@@ -1051,10 +1080,22 @@ pub fn detect_runtime_health(paths: &ConfigPaths, config: &Config) -> RuntimeHea
         });
     let transcription_engine_ready = match config.transcribe.engine {
         TranscribeEngine::WhisperRs => model_ready,
-        TranscribeEngine::FasterWhisper => uv_available,
+        TranscribeEngine::FasterWhisper => uv_available && report.decoder_ready,
     };
-    let cleanup_ready = !config.transcribe.cleanup.enabled
-        || cleanup_command_ready(&config.transcribe.cleanup.command);
+    let cleanup_ready = source_review_ready;
+    let fallback_renderer_ready = ffmpeg_available && ffprobe_available && magick_available;
+    let configured_overlay =
+        crate::pipelines::burnin::configured_style(config, None, None).uses_overlay_renderer();
+    let native_renderer_ready = !configured_overlay
+        && ffmpeg_available
+        && crate::media::ffmpeg_supports_filter("subtitles").unwrap_or(false);
+    let render_ready =
+        ffmpeg_available && ffprobe_available && (fallback_renderer_ready || native_renderer_ready);
+    let translated_workflow_ready = transcription_engine_ready
+        && model_ready
+        && source_review_ready
+        && translation_ready
+        && render_ready;
 
     let mut missing = Vec::new();
     if !paths.config_path.exists() {
@@ -1078,7 +1119,7 @@ pub fn detect_runtime_health(paths: &ConfigPaths, config: &Config) -> RuntimeHea
     if !transcription_engine_ready {
         missing.push("transcription_engine".to_string());
     }
-    if !cleanup_ready {
+    if config.transcribe.cleanup.enabled && !cleanup_ready {
         missing.push("cleanup".to_string());
     }
 
@@ -1094,9 +1135,14 @@ pub fn detect_runtime_health(paths: &ConfigPaths, config: &Config) -> RuntimeHea
         uv_available,
         codex_available,
         transcription_engine_ready,
+        cleanup_enabled: config.transcribe.cleanup.enabled,
         cleanup_ready,
+        source_review_ready,
+        translation_ready,
+        render_ready,
+        translated_workflow_ready,
         build_ready: cargo_available && cmake_available,
-        fallback_renderer_ready: magick_available,
+        fallback_renderer_ready,
         model_ready,
         missing,
     }
@@ -1129,6 +1175,41 @@ mod tests {
             "lilaccaps-runtime-{name}-{}-{unique}",
             std::process::id()
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caption_readiness_is_independent_of_cleanup_enabled_and_checks_each_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            ScopedTempPath::directory(&std::env::temp_dir(), "caption-capabilities").unwrap();
+        let command = directory.path().join("working-codex");
+        fs::write(&command, "#!/bin/sh\nif [ \"$1 $2\" = 'exec --help' ]; then\n echo '--ignore-user-config --sandbox --ephemeral --skip-git-repo-check --config --output-schema --output-last-message --model'\nelse\n echo 'Logged in using ChatGPT'\nfi\n").unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = crate::config::default_config().unwrap();
+        assert!(!config.transcribe.cleanup.enabled);
+        config.transcribe.cleanup.command = directory
+            .path()
+            .join("missing-codex")
+            .to_string_lossy()
+            .into_owned();
+        config.translate.command = command.to_string_lossy().into_owned();
+        let source = super::caption_agent_status(&config, false);
+        let translation = super::caption_agent_status(&config, true);
+        assert!(
+            !source.healthy,
+            "disabled cleanup must not imply source review is ready"
+        );
+        assert!(source.error.unwrap().contains("transcribe.cleanup.command"));
+        assert!(
+            translation.healthy,
+            "translation must check its own configured command"
+        );
+        assert_eq!(translation.path, Some(command));
+        config.translate.codex_home = Some(directory.path().join("missing-profile"));
+        let translation = super::caption_agent_status(&config, true);
+        assert!(!translation.healthy);
+        assert!(translation.error.unwrap().contains("translate.codex_home"));
     }
 
     #[test]
@@ -1209,6 +1290,7 @@ mod tests {
 
         let report = DoctorReport {
             statuses: Vec::new(),
+            decoder_ready: false,
             missing_commands: vec!["ffmpeg".to_string()],
             advisories: vec!["ffmpeg missing".to_string()],
             brew_packages: vec!["ffmpeg".to_string()],

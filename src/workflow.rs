@@ -2,6 +2,8 @@
 //! explicit operation bound to the exact captions and assets that were accepted.
 mod initialisation;
 mod publication;
+mod review_settings;
+use review_settings::{StageSettings, authority, read_context};
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -43,6 +45,12 @@ struct Project {
     duration_seconds: f64,
     target_language: Option<String>,
     context: String,
+    #[serde(default)]
+    source_context: String,
+    #[serde(default)]
+    translation_context: String,
+    #[serde(default)]
+    source_pre_reviewed: bool,
     watermark: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     raw_source: Option<RawSource>,
@@ -79,6 +87,10 @@ struct Stage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_report_sha256: Option<String>,
     report_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +101,22 @@ struct ReviewFingerprint {
     source_report_sha256: String,
     target_report_sha256: Option<String>,
     watermark_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qa_policy_sha256: Option<String>,
+}
+
+impl ReviewFingerprint {
+    fn matches_current(&self, current: &Self) -> bool {
+        // Previously accepted revisions did not always bind cue policy. They
+        // still have to pass current issue, caption and asset checks.
+        let mut expected = self.clone();
+        if expected.qa_policy_sha256.is_none() {
+            expected
+                .qa_policy_sha256
+                .clone_from(&current.qa_policy_sha256);
+        }
+        expected == *current
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,21 +185,23 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
     if target_language.as_ref().is_some_and(String::is_empty) {
         bail!("target language must not be empty");
     }
-    let context = match args.context_file {
-        Some(path) => read_text_bounded(&path, 64 * 1024)?,
-        None => String::new(),
-    };
-    if context.chars().count() > caption_agent::MAX_CONTEXT_CHARACTERS {
-        bail!("caption context is too long; use a glossary or summary under 32,000 characters");
+    let context = read_context(args.context_file)?;
+    let source_context = read_context(args.source_context_file)?;
+    let translation_context = read_context(args.translation_context_file)?;
+    review_settings::combine(&context, &source_context)?;
+    review_settings::combine(&context, &translation_context)?;
+    if !args.subs_reviewed {
+        crate::translate::validate_agent_config(
+            &config.transcribe.cleanup.command,
+            &config.transcribe.cleanup.model,
+            &config.transcribe.cleanup.reasoning_effort,
+            "transcribe.cleanup",
+        )?;
+        caption_agent::validate_batch_config(&config.transcribe.cleanup.batch)?;
     }
-    crate::translate::validate_agent_config(
-        &config.transcribe.cleanup.command,
-        &config.transcribe.cleanup.model,
-        &config.transcribe.cleanup.reasoning_effort,
-        "transcribe.cleanup",
-    )?;
     if target_language.is_some() {
         crate::translate::validate_config(&config.translate)?;
+        caption_agent::validate_batch_config(&config.translate.batch)?;
     }
     let imported = match args.subs {
         Some(path) => {
@@ -186,6 +216,24 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
         }
         None => None,
     };
+    // A new transcription can produce an offline zero-cue outcome or important
+    // raw QA evidence. Only preflight before project creation for known text.
+    if imported.is_some() {
+        if !args.subs_reviewed {
+            crate::translate::preflight_agent(
+                &config.transcribe.cleanup.command,
+                config.transcribe.cleanup.codex_home.as_deref(),
+                "transcribe.cleanup",
+            )?;
+        }
+        if target_language.is_some() {
+            crate::translate::preflight_agent(
+                &config.translate.command,
+                config.translate.codex_home.as_deref(),
+                "translate",
+            )?;
+        }
+    }
     let watermark = args
         .watermark
         .as_ref()
@@ -210,6 +258,9 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
             duration_seconds: metadata.duration_seconds,
             target_language,
             context,
+            source_context,
+            translation_context,
+            source_pre_reviewed: args.subs_reviewed,
             watermark: args.watermark,
             raw_source: Some(if imported.is_some() {
                 RawSource::Imported
@@ -241,6 +292,7 @@ pub fn start(args: WorkflowStartArgs) -> Result<WorkflowStatus> {
         project: path.clone(),
         config_path: args.config_path,
         subs: None,
+        subs_reviewed: false,
         transcribe: false,
         review_source: false,
         retranslate: false,
@@ -312,11 +364,13 @@ fn resume_project(
             }
             project.raw_sha256 = Some(file_sha256(&raw_path)?);
             project.raw_source = Some(RawSource::Imported);
+            project.source_pre_reviewed = args.subs_reviewed;
             project
                 .raw_coverage_gaps
                 .reanchor(&mut project.raw_review_issues, &cues);
         } else {
             project.raw_source = Some(RawSource::Transcription);
+            project.source_pre_reviewed = false;
             project.raw_review_issues.clear();
             project.raw_coverage_gaps = Default::default();
         }
@@ -355,12 +409,8 @@ fn resume_project(
                     .path
                     .clone_from(&local.config.transcribe.model.path);
             }
+            asr.config.transcribe.cleanup = local.config.transcribe.cleanup.clone();
             asr.config.transcribe.cleanup.enabled = false;
-            asr.config
-                .transcribe
-                .cleanup
-                .command
-                .clone_from(&local.config.transcribe.cleanup.command);
             validate_transcribe_config(&asr.config.transcribe)?;
             crate::media::ensure_ffmpeg_available()?;
             eprintln!("workflow_stage = transcribe");
@@ -428,7 +478,11 @@ fn resume_project(
         save_project(path, &project)?;
     }
     verify_raw(path, &project)?;
-    if project.source.is_none() || args.review_source {
+    let source_settings = StageSettings::source(&project, &config)?;
+    if project.source.is_none()
+        || args.review_source
+        || source_settings.stale(project.source.as_ref())?
+    {
         eprintln!("workflow_stage = review_source");
         let input = if let Some(stage) = &project.source {
             captions_path(path, stage, "source")?
@@ -442,19 +496,9 @@ fn resume_project(
             &config.transcribe.cues,
             "source",
         )?;
-        let runtime = require_trusted_runtime(&config, local, explicit_config)?;
-        let mut cleanup = config.transcribe.cleanup.clone();
-        require_matching_setting(
-            explicit_config,
-            cleanup.command == local.config.transcribe.cleanup.command,
-            "transcribe.cleanup.command",
-        )?;
-        cleanup
-            .command
-            .clone_from(&local.config.transcribe.cleanup.command);
         let raw = parse_srt_file(&path.join(RAW))?;
         let mut prior = project.raw_review_issues.clone();
-        let mut context = ReviewContext::new(&project.context, &raw);
+        let mut context = ReviewContext::new(&source_settings.context, &raw);
         let previous = project
             .source
             .as_ref()
@@ -472,14 +516,55 @@ fn resume_project(
         }
         project.raw_coverage_gaps.reanchor(&mut prior, &cues);
         context.prior_issues = &prior;
-        let reviewed = caption_agent::review_transcript(runtime, &cleanup, &cues, context)?;
+        let (reviewed, execution) = if project.source_pre_reviewed && !args.review_source {
+            let mut report = caption_agent::provided_reviewed_source();
+            report.issues = prior;
+            (ReviewedCaptions { cues, report }, authority(None)?)
+        } else {
+            let runtime = require_trusted_runtime(&config, local, explicit_config)?;
+            let mut cleanup = review_settings::trusted_source(&config, local, explicit_config)?;
+            let execution = authority(Some((
+                runtime,
+                &cleanup.command,
+                cleanup.codex_home.as_deref(),
+                &cleanup.batch,
+            )))?;
+            if args.review_source {
+                cleanup.batch.checkpoint = false;
+            }
+            let reviewed = caption_agent::review_transcript(runtime, &cleanup, &cues, context)?;
+            project.source_pre_reviewed = false;
+            (reviewed, execution)
+        };
         check_cues(
             &reviewed.cues,
             project.duration_seconds,
             &config.transcribe.cues,
             "source",
         )?;
-        project.source = Some(save_stage(path, "source", &input_hash, reviewed)?);
+        let same_evidence = previous
+            .as_ref()
+            .map(|before| review_settings::same_evidence(before, &reviewed.report))
+            .transpose()?
+            .unwrap_or(false);
+        let next = save_stage(
+            path,
+            "source",
+            &input_hash,
+            reviewed,
+            &source_settings,
+            execution,
+        )?;
+        if same_evidence
+            && let (Some(previous), Some(target)) = (&project.source, &mut project.target)
+            && target.source_report_sha256.as_ref() == Some(&previous.report_sha256)
+        {
+            // Preserve the existing translation (including manual edits) when
+            // only request timings/cache metrics differ. Its source SRT hash
+            // must still match separately before the target can be reused.
+            target.source_report_sha256 = Some(next.report_sha256.clone());
+        }
+        project.source = Some(next);
         project.acceptance = None;
         save_project(path, &project)?;
     }
@@ -492,8 +577,10 @@ fn resume_project(
         &config.transcribe.cues,
         "source",
     )?;
+    let target_settings = StageSettings::target(&project, &config)?;
     if let Some(language) = &project.target_language
         && (args.retranslate
+            || target_settings.stale(project.target.as_ref())?
             || project
                 .target
                 .as_ref()
@@ -501,15 +588,16 @@ fn resume_project(
     {
         eprintln!("workflow_stage = translate_and_review");
         let runtime = require_trusted_runtime(&config, local, explicit_config)?;
-        let mut translate = config.translate.clone();
-        require_matching_setting(
-            explicit_config,
-            translate.command == local.config.translate.command,
-            "translate.command",
-        )?;
-        translate
-            .command
-            .clone_from(&local.config.translate.command);
+        let mut translate = review_settings::trusted_target(&config, local, explicit_config)?;
+        let execution = authority(Some((
+            runtime,
+            &translate.command,
+            translate.codex_home.as_deref(),
+            &translate.batch,
+        )))?;
+        if args.retranslate {
+            translate.batch.checkpoint = false;
+        }
         let raw = parse_srt_file(&path.join(RAW))?;
         let source_report = stage_report(path, source_stage, "source")?;
         let previous = project
@@ -517,7 +605,7 @@ fn resume_project(
             .as_ref()
             .map(|target| stage_report(path, target, "target"))
             .transpose()?;
-        let mut context = ReviewContext::new(&project.context, &raw);
+        let mut context = ReviewContext::new(&target_settings.context, &raw);
         context.include_original_wording(&source_report);
         let mut prior = Vec::new();
         if let Some(report) = &previous {
@@ -541,7 +629,14 @@ fn resume_project(
             "target",
         )?;
         // Every refresh gets a new directory. Older translations and user edits stay intact.
-        let mut target = save_stage(path, "target", &source_hash, reviewed)?;
+        let mut target = save_stage(
+            path,
+            "target",
+            &source_hash,
+            reviewed,
+            &target_settings,
+            execution,
+        )?;
         target.source_report_sha256 = Some(source_stage.report_sha256.clone());
         project.target = Some(target);
         project.acceptance = None;
@@ -605,12 +700,10 @@ pub fn render(args: WorkflowRenderArgs) -> Result<WorkflowStatus> {
     if !matches!(current.state.as_str(), "accepted" | "rendered") {
         bail!("workflow is {}; {}", current.state, current.next_action);
     }
-    let expected = project
-        .acceptance
-        .as_ref()
-        .context("captions have not been accepted")?
+    let expected = current
         .fingerprint
-        .clone();
+        .clone()
+        .context("captions have not been accepted")?;
     if fingerprint(&path, &project)? != expected {
         bail!("captions or watermark changed after acceptance; review and accept them again");
     }
@@ -623,7 +716,7 @@ pub fn render(args: WorkflowRenderArgs) -> Result<WorkflowStatus> {
     );
     if recovered.is_some_and(|pending| {
         pending.record.output == output
-            && pending.record.fingerprint == expected
+            && pending.record.fingerprint.matches_current(&expected)
             && pending.font == args.font
             && pending.size == args.size
     }) {
@@ -837,15 +930,22 @@ fn status_for(path: &Path, project: &Project) -> Result<WorkflowStatus> {
     )?);
     status.manually_edited_source = source.generated_sha256 != source_hash;
     status.source_subtitles = Some(source_path.clone());
+    if StageSettings::source(project, &config)?.stale(Some(source))? {
+        status.state = "source_review_stale".into();
+        status.next_action = "Source-review settings or context changed. Run `lilaccaps workflow resume <project>` for a new revision.".into();
+        return Ok(status);
+    }
     let selected_hash;
     if let Some(language) = &project.target_language {
         let Some(target) = &project.target else {
             status.state = "translation_pending".to_owned();
             return Ok(status);
         };
-        if !target_is_current(target, source, &source_hash) {
+        if !target_is_current(target, source, &source_hash)
+            || StageSettings::target(project, &config)?.stale(Some(target))?
+        {
             status.state = "translation_stale".to_owned();
-            status.next_action = "Source captions changed. Run `lilaccaps workflow resume <project>` to create a new translation revision.".to_owned();
+            status.next_action = "Source captions, translation settings or context changed. Run `lilaccaps workflow resume <project>` to create a new translation revision.".to_owned();
             return Ok(status);
         }
         let target_path = captions_path(path, target, "target")?;
@@ -884,7 +984,7 @@ fn status_for(path: &Path, project: &Project) -> Result<WorkflowStatus> {
     status.fingerprint = Some(current.clone());
     let issues_digest = issues_sha256(&status.issues)?;
     if let Some(review) = &project.acceptance
-        && review.fingerprint == current
+        && review.fingerprint.matches_current(&current)
         && review.issues_acknowledged == status.issues.len()
         && review
             .issues_sha256
@@ -896,7 +996,7 @@ fn status_for(path: &Path, project: &Project) -> Result<WorkflowStatus> {
             "Run `lilaccaps workflow render <project>`; font and size can be set for this render."
                 .to_owned();
         if project.renders.last().is_some_and(|item| {
-            item.fingerprint == current
+            item.fingerprint.matches_current(&current)
                 && file_sha256(&item.output).is_ok_and(|hash| hash == item.sha256)
         }) {
             status.state = "rendered".to_owned();
@@ -1012,6 +1112,8 @@ fn save_stage(
     kind: &str,
     input_hash: &str,
     reviewed: ReviewedCaptions,
+    settings: &StageSettings,
+    authority: String,
 ) -> Result<Stage> {
     let directory = reserve_revision(path, kind)?;
     let dir = path.join(&directory);
@@ -1026,6 +1128,8 @@ fn save_stage(
         source_report_sha256: None,
         generated_sha256: file_sha256(&dir.join("captions.srt"))?,
         report_sha256: file_sha256(&dir.join("review.json"))?,
+        settings_sha256: Some(settings.digest(&authority)?),
+        authority_sha256: Some(authority),
     })
 }
 
@@ -1121,6 +1225,9 @@ fn fingerprint(path: &Path, project: &Project) -> Result<ReviewFingerprint> {
         selected_sha256,
         source_report_sha256: source.report_sha256.clone(),
         target_report_sha256,
+        qa_policy_sha256: Some(crate::runtime::sha256_bytes(&serde_json::to_vec(
+            &project_config(path)?.transcribe.cues,
+        )?)),
         watermark_sha256: if project.watermark.is_some() {
             watermark_presets::load_snapshot(&path.join("watermark"))?;
             Some(directory_sha256(&path.join("watermark"))?)
@@ -1204,6 +1311,13 @@ fn load_project(path: &Path) -> Result<Project> {
         || project.target.is_some())
     {
         bail!("a zero-cue project cannot contain an active caption checkpoint");
+    }
+    if project.source_pre_reviewed
+        && project
+            .raw_source
+            .is_some_and(|source| source != RawSource::Imported)
+    {
+        bail!("pre-reviewed source must be an imported SRT");
     }
     if !project.raw_coverage_gaps.valid()
         || (project.raw_source == Some(RawSource::CoverageReviewRequired)
@@ -1373,8 +1487,18 @@ fn write_review(path: &Path, project: &Project, status: &WorkflowStatus) -> Resu
             ));
         }
     }
-    text.push_str("\nThe agent used text and neighbouring cues. It did not listen to the audio. Check uncertain phrases against the recording, then review names, numbers, meaning, and reading speed. Each revision has a JSON report. Edit the selected SRT to make corrections and use `workflow status <project> --json` for current findings. Source edits after translation require `workflow resume` to create a fresh target revision; previous files are kept.\n");
-    text.push_str(&format!("\nSource edited after its agent pass: **{}**. Selected captions edited after their agent pass: **{}**.\n", status.manually_edited_source, status.manually_edited_selected));
+    let source_label = if project.source_pre_reviewed {
+        text.push_str("\nThe supplied source SRT was marked as already reviewed. Its source revision records that choice and has zero source-agent passes.\n");
+        "Source edited after import"
+    } else {
+        text.push_str("\nThe source agent reviewed caption text and neighbouring cues.\n");
+        "Source edited after its agent pass"
+    };
+    text.push_str("Check uncertain phrases against the recording, then review names, numbers, meaning and reading speed. Each revision has a JSON report. Edit the selected SRT to make corrections and use `workflow status <project> --json` for current findings. After editing a translated source, run `workflow resume <project>` to create a new target revision. Previous files stay in the project.\n");
+    text.push_str(&format!(
+        "\n{source_label}: **{}**. Selected captions edited after generation or import: **{}**.\n",
+        status.manually_edited_source, status.manually_edited_selected
+    ));
     if let Some(name) = &project.watermark {
         text.push_str(&format!(
             "\nWatermark: `{name}` (a project copy with its own assets).\n"
@@ -1451,6 +1575,8 @@ mod tests {
             input_sha256: String::new(),
             generated_sha256: String::new(),
             report_sha256: String::new(),
+            settings_sha256: None,
+            authority_sha256: None,
         };
         assert!(stage_directory(Path::new("/tmp"), &stage, "source").is_err());
     }

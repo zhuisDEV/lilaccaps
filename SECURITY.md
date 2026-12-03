@@ -43,7 +43,8 @@ does not contain private media or API keys.
   a path, symlink, or hard link.
 - Replacement transcripts, configs and videos retain their existing Unix access bits. New text
   outputs and agent scratch directories request owner-only Unix permissions.
-- Resuming a caption project takes executable paths from local user settings. A custom trusted
+- Resuming a caption project takes executable paths, Codex profiles and batch limits from local user settings.
+  Validated review checkpoints can contain subtitle text and are stored under the runtime with private permissions. A custom trusted
   config can be supplied explicitly from outside the project. Project files retain language,
   model and review settings.
 - Temporary audio and overlay assets use unique per-process names and are removed automatically.

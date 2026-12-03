@@ -303,7 +303,7 @@ pub(crate) fn optimize_cues_with_origins(
         })
         .collect::<Vec<_>>();
     merge_simultaneous_cues(&mut normalized, spans.as_mut());
-    let mut optimized = normalized
+    let mut optimized = merge_short_cues(normalized, policy, spans.as_mut())
         .into_iter()
         .flat_map(|cue| {
             // Preserve byte offsets only for text joined from distinct sources.
@@ -397,35 +397,89 @@ fn merge_simultaneous_cues(
         if first.start_cs != next.start_cs {
             return false;
         }
-        if let Some(spans) = &mut spans {
-            let offset = first.text.len() + 1;
-            let mut combined = spans[first.index].clone();
-            if combined.len() == 1 {
-                combined[0].end = first.text.len();
-            }
-            // Single-origin parts can share a span from their unsplit parent.
-            // Use the length of the actual part when it is joined to another.
-            if let [other] = spans[next.index].as_slice() {
-                combined.push(OriginSpan {
-                    segment: other.segment,
-                    start: offset,
-                    end: offset + next.text.len(),
-                });
-            } else {
-                combined.extend(spans[next.index].iter().map(|s| OriginSpan {
-                    segment: s.segment,
-                    start: offset + s.start,
-                    end: offset + s.end,
-                }));
-            }
-            first.index = spans.len();
-            spans.push(combined);
-        }
-        first.text.push('\n');
-        first.text.push_str(&next.text);
-        first.end_cs = first.end_cs.max(next.end_cs);
+        append_cue(first, next, "\n", spans.as_deref_mut());
         true
     });
+}
+
+fn merge_short_cues(
+    cues: Vec<SubtitleCue>,
+    policy: CuePolicy,
+    mut spans: Option<&mut Vec<Vec<OriginSpan>>>,
+) -> Vec<SubtitleCue> {
+    // Stay inside the permitted padding without joining across a sentence,
+    // a change of speaker, a sound annotation, or an audible pause.
+    let max_gap_cs = policy.end_padding_cs.clamp(0, 25);
+    let mut merged: Vec<SubtitleCue> = Vec::new();
+    for cue in cues {
+        if let Some(first) = merged.last_mut() {
+            let short = first.end_cs - first.start_cs < policy.min_duration_cs
+                || cue.end_cs - cue.start_cs < policy.min_duration_cs;
+            let gap = cue.start_cs - first.end_cs;
+            let boundary = |text: &str| {
+                text.contains('\n')
+                    || text.starts_with(['-', '—', '–', '[', '(', '（', '【'])
+                    || text.ends_with([']', ')', '）', '】'])
+            };
+            if short
+                && (0..=max_gap_cs).contains(&gap)
+                && cue.end_cs - first.start_cs <= policy.max_duration_cs
+                && !ends_with_strong_punctuation(&first.text)
+                && !boundary(&first.text)
+                && !boundary(&cue.text)
+            {
+                let left = first.text.chars().next_back();
+                let right = cue.text.chars().next();
+                let no_space = right.is_some_and(is_forbidden_line_start)
+                    || left.zip(right).is_some_and(|(a, b)| {
+                        (is_cjk_character(a) || is_forbidden_line_start(a)) && is_cjk_character(b)
+                    });
+                let separator = if no_space { "" } else { " " };
+                let text = format!("{}{separator}{}", first.text, cue.text);
+                if text.chars().count() <= cue_character_limit(&text, policy) {
+                    append_cue(first, &cue, separator, spans.as_deref_mut());
+                    continue;
+                }
+            }
+        }
+        merged.push(cue);
+    }
+    merged
+}
+
+fn append_cue(
+    first: &mut SubtitleCue,
+    next: &SubtitleCue,
+    separator: &str,
+    spans: Option<&mut Vec<Vec<OriginSpan>>>,
+) {
+    if let Some(spans) = spans {
+        let offset = first.text.len() + separator.len();
+        let mut combined = spans[first.index].clone();
+        if combined.len() == 1 {
+            combined[0].end = first.text.len();
+        }
+        // Single-origin parts can share a span from their unsplit parent.
+        // Use the length of the actual part when it is joined to another.
+        if let [other] = spans[next.index].as_slice() {
+            combined.push(OriginSpan {
+                segment: other.segment,
+                start: offset,
+                end: offset + next.text.len(),
+            });
+        } else {
+            combined.extend(spans[next.index].iter().map(|s| OriginSpan {
+                segment: s.segment,
+                start: offset + s.start,
+                end: offset + s.end,
+            }));
+        }
+        first.index = spans.len();
+        spans.push(combined);
+    }
+    first.text.push_str(separator);
+    first.text.push_str(&next.text);
+    first.end_cs = first.end_cs.max(next.end_cs);
 }
 
 fn split_long_cue(cue: SubtitleCue, policy: CuePolicy) -> Vec<SubtitleCue> {
@@ -982,6 +1036,149 @@ mod tests {
         assert_eq!(optimized[1].start_cs, 200);
         assert_eq!(optimized[1].end_cs, 280);
         assert_eq!(optimized[1].text, "second");
+    }
+
+    #[test]
+    fn optimizer_regroups_feasible_short_fragments_without_losing_words() {
+        let optimized = optimize_cues(
+            vec![
+                SubtitleCue {
+                    index: 1,
+                    start_cs: 0,
+                    end_cs: 35,
+                    text: "A short".into(),
+                },
+                SubtitleCue {
+                    index: 2,
+                    start_cs: 40,
+                    end_cs: 80,
+                    text: "fragment.".into(),
+                },
+                SubtitleCue {
+                    index: 3,
+                    start_cs: 100,
+                    end_cs: 140,
+                    text: "Next sentence.".into(),
+                },
+            ],
+            200,
+            cue_policy(),
+        );
+        assert_eq!(optimized.len(), 2);
+        assert_eq!(optimized[0].text, "A short fragment.");
+        assert_eq!(optimized[0].start_cs, 0);
+        assert_eq!(optimized[1].text, "Next sentence.");
+        assert!(optimized[0].end_cs <= optimized[1].start_cs);
+        validate_cues(&optimized, cue_policy()).unwrap();
+    }
+
+    #[test]
+    fn short_cue_regrouping_preserves_silence_boundaries_and_readability_limits() {
+        for (first, second, second_start) in [
+            ("First", "later", 100),
+            ("First.", "Next", 40),
+            ("- Speaker one", "- Speaker two", 40),
+            ("first\nsecond", "third", 40),
+            (
+                "One two three four five six seven",
+                "eight nine ten eleven twelve",
+                40,
+            ),
+        ] {
+            let optimized = optimize_cues(
+                vec![
+                    SubtitleCue {
+                        index: 1,
+                        start_cs: 0,
+                        end_cs: 35,
+                        text: first.into(),
+                    },
+                    SubtitleCue {
+                        index: 2,
+                        start_cs: second_start,
+                        end_cs: second_start + 40,
+                        text: second.into(),
+                    },
+                ],
+                300,
+                cue_policy(),
+            );
+            assert!(
+                optimized.len() >= 2,
+                "must not merge {first:?} and {second:?}"
+            );
+            let all_text = optimized
+                .iter()
+                .map(|cue| cue.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                all_text.split_whitespace().collect::<Vec<_>>(),
+                format!("{first} {second}")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                optimized
+                    .windows(2)
+                    .all(|pair| pair[0].end_cs <= pair[1].start_cs)
+            );
+        }
+    }
+
+    #[test]
+    fn short_cue_regrouping_respects_maximum_duration_and_cjk_spacing() {
+        let cues = |second_end, left: &str, right: &str| {
+            vec![
+                SubtitleCue {
+                    index: 1,
+                    start_cs: 0,
+                    end_cs: 35,
+                    text: left.into(),
+                },
+                SubtitleCue {
+                    index: 2,
+                    start_cs: 40,
+                    end_cs: second_end,
+                    text: right.into(),
+                },
+            ]
+        };
+        let too_long = optimize_cues(cues(625, "A short", "fragment"), 700, cue_policy());
+        assert_eq!(too_long.len(), 2);
+        let report = validate_cues(&too_long, cue_policy()).unwrap();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("below"))
+        );
+        let cjk = optimize_cues(cues(80, "你好，", "世界。"), 100, cue_policy());
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].text, "你好，世界。");
+    }
+
+    #[test]
+    fn short_merges_preserve_segment_origins_and_keep_annotations_separate() {
+        let mut origins = Vec::new();
+        let cues = [
+            (31, 0, 35, "A short"),
+            (32, 40, 80, "fragment"),
+            (33, 84, 120, "[Music]"),
+        ]
+        .map(|(index, start_cs, end_cs, text)| SubtitleCue {
+            index,
+            start_cs,
+            end_cs,
+            text: text.into(),
+        });
+        let result =
+            super::optimize_cues_with_origins(cues.to_vec(), 200, cue_policy(), Some(&mut origins));
+        assert_eq!(
+            result.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["A short fragment", "[Music]"]
+        );
+        assert_eq!(origins, [vec![31, 32], vec![33]]);
     }
 
     #[test]

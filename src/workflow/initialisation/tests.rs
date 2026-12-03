@@ -157,6 +157,7 @@ fn workflow_resume_finishes_an_interrupted_start_with_the_verified_sibling() {
         project: destination.clone(),
         config_path: Some(config),
         subs: None,
+        subs_reviewed: false,
         transcribe: false,
         review_source: false,
         retranslate: false,

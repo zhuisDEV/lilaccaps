@@ -2,6 +2,8 @@
 mod common;
 #[path = "workflow/coverage.rs"]
 mod coverage;
+#[path = "workflow/review.rs"]
+mod review;
 
 use common::Fixture;
 use serde_json::Value;
@@ -43,9 +45,15 @@ fn fixture() -> Fixture {
     let mock = fixture.0.join("mock-codex");
     fs::write(&mock, r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
+if sys.argv[1:] == ['exec', '--help']:
+    print('--ignore-user-config --sandbox --ephemeral --skip-git-repo-check --config --output-schema --output-last-message --model'); sys.exit(0)
+if sys.argv[1:] == ['login', 'status']:
+    print('Logged in using ChatGPT'); sys.exit(0)
 args = sys.argv[1:]
 payload = json.loads(sys.stdin.read().split('Input JSON:\n', 1)[1])
 root = pathlib.Path(os.environ['WORKFLOW_FIXTURE'])
+with (root / 'payloads.jsonl').open('a') as f:
+    f.write(json.dumps(payload) + '\n')
 with (root / 'requests').open('a') as f:
     f.write(payload['task'] + ':' + payload['stage'] + '\n')
 if payload['task'] == 'translation' and (root / 'fail-translation').exists():
@@ -388,6 +396,16 @@ fn resumed_projects_use_only_local_execution_authority_including_legacy_revision
     let mut project: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     project["format_version"] = 1.into();
     project.as_object_mut().unwrap().remove("raw_source");
+    for name in ["source", "target"] {
+        project[name]
+            .as_object_mut()
+            .unwrap()
+            .remove("settings_sha256");
+        project[name]
+            .as_object_mut()
+            .unwrap()
+            .remove("authority_sha256");
+    }
     fs::write(&manifest, serde_json::to_vec(&project).unwrap()).unwrap();
     let settings = fixture.0.join("job/config.toml");
     let original = fs::read_to_string(&settings).unwrap();
@@ -523,6 +541,10 @@ fn uncertain_wording_survives_revisions_and_current_target_edits_require_fresh_r
     .unwrap();
     fs::write(fixture.0.join("mock-codex"), r#"#!/usr/bin/env python3
 import json, os, pathlib, sys
+if sys.argv[1:] == ['exec', '--help']:
+    print('--ignore-user-config --sandbox --ephemeral --skip-git-repo-check --config --output-schema --output-last-message --model'); sys.exit(0)
+if sys.argv[1:] == ['login', 'status']:
+    print('Logged in using ChatGPT'); sys.exit(0)
 root = pathlib.Path(os.environ["WORKFLOW_FIXTURE"])
 data = json.loads(sys.stdin.read().split("Input JSON:\n", 1)[1])
 log = root / "quality-prompts"
@@ -655,12 +677,10 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
 #[test]
 fn raw_confidence_survives_a_failed_review_and_protects_the_retried_source() {
     let fixture = fixture();
-    let uv = fixture.0.join("uv");
-    fs::write(&uv, r#"#!/bin/sh
-if [ "$1" = "--version" ]; then echo "uv fixture"; exit 0; fi
-echo '{"language":"en","duration":3,"duration_after_vad":2,"segments":[{"text":"Mara paid.","start":0.1,"end":1.8,"words":[{"text":"Mara","start":0.1,"end":0.8,"confidence":0.31},{"text":" paid.","start":0.8,"end":1.8,"confidence":0.99}]}],"second_listens":[{"start":0.1,"end":1.8,"text":"Nara paid."}]}'
-"#).unwrap();
-    fs::set_permissions(&uv, fs::Permissions::from_mode(0o700)).unwrap();
+    common::mock_uv(
+        &fixture.0.join("uv"),
+        r#"echo '{"language":"en","duration":3,"duration_after_vad":2,"segments":[{"text":"Mara paid.","start":0.1,"end":1.8,"words":[{"text":"Mara","start":0.1,"end":0.8,"confidence":0.31},{"text":" paid.","start":0.8,"end":1.8,"confidence":0.99}]}],"second_listens":[{"start":0.1,"end":1.8,"text":"Nara paid."}]}'"#,
+    );
     let mock = fixture.0.join("mock-codex");
     fs::write(&mock, "#!/bin/sh\nexit 7\n").unwrap();
     let mut search = vec![fixture.0.clone()];
@@ -712,6 +732,10 @@ echo '{"language":"en","duration":3,"duration_after_vad":2,"segments":[{"text":"
     fs::write(raw, complete).unwrap();
     fs::write(mock, r#"#!/usr/bin/env python3
 import json, pathlib, sys
+if sys.argv[1:] == ['exec', '--help']:
+    print('--ignore-user-config --sandbox --ephemeral --skip-git-repo-check --config --output-schema --output-last-message --model'); sys.exit(0)
+if sys.argv[1:] == ['login', 'status']:
+    print('Logged in using ChatGPT'); sys.exit(0)
 p = json.loads(sys.stdin.read().split("Input JSON:\n",1)[1])
 assert any("31%" in i["message"] and "Nara paid." in i["message"] for i in p["known_issues"])
 r = {"cues":[{"cue_id":x["cue_id"],"text":x["source_text"].replace("Mara","Nara")} for x in p["cues"]],"issues":[]}
@@ -785,6 +809,9 @@ fn source_only_legacy_workflow_checks_current_facts_and_allows_an_intentional_co
 #[test]
 fn workflow_no_speech_is_durable_and_recovers_only_with_explicit_input() {
     let fixture = fixture();
+    let reviewer = fixture.0.join("mock-codex");
+    let offline = fixture.0.join("offline-codex");
+    fs::rename(&reviewer, &offline).unwrap();
     let silent = fixture.0.join("silent.mp4");
     let result = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-i"])
@@ -837,6 +864,7 @@ fn workflow_no_speech_is_durable_and_recovers_only_with_explicit_input() {
     assert!(!refused.status.success());
     assert_eq!(fs::read_to_string(&raw).unwrap(), "uncheckpointed fragment");
     fs::rename(raw, fixture.0.join("fragment.srt")).unwrap();
+    fs::rename(offline, reviewer).unwrap();
     success(run(
         &fixture,
         &["workflow", "resume", "job", "--subs", "source.srt"],

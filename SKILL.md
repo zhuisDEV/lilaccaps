@@ -16,6 +16,9 @@ burn-in, finish the review, record acceptance and render within that scope.
   `LILACCAPS_HOME` overrides runtime storage, including the `models/` and `watermarks/` directories.
   Preserve the configured `agent.skill_path` for Codex or OpenClaw.
 - Use `lilaccaps doctor` to check prerequisites and `lilaccaps status` for installation health.
+- Check `source_review_ready` and `translation_ready` for agent work. Each stage can select its
+  existing login with `transcribe.cleanup.codex_home` or `translate.codex_home`. Preserve those
+  settings when invoking lilaccaps from Codex or OpenClaw.
 - When the user requests an upgrade, run `lilaccaps update`, then check the first line of
   `lilaccaps --version`. This release reports `lilaccaps 1.1.0`. Building requires Rust 1.89+
   and CMake. Use `--skip-dependencies` to skip managed Homebrew updates and pass
@@ -32,7 +35,12 @@ Omit `--to` for source captions only. With a target, the translated SRT is selec
 Use `--subs input.srt` to import existing captions, `--watermark NAME` to copy a saved preset, or
 `--context-file glossary.txt` to supply names and terminology (up to 32,000 characters and 64 KiB).
 The configured engine is used by default. For faster-whisper, add
-`--engine faster-whisper --model large-v3-turbo`. It requires `uv` and may download the model.
+`--engine faster-whisper --model large-v3-turbo`. It requires `uv` and Python 3.10–3.13 and may download the model.
+
+Use `--source-context-file` for source-only guidance and `--translation-context-file` for the
+target language or style. Add `--subs-reviewed` to `--subs` only for an explicitly reviewed SRT.
+This skips its source pass and still verifies the requested translation. If a batch fails, resume
+the project to reuse validated work. Check request counts and cache hits in the review report.
 
 Source review and translation each have a generation and a verification pass. They send caption
 text, glossary and review evidence through the existing Codex ChatGPT login. Audio and video stay

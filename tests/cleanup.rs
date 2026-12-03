@@ -18,12 +18,10 @@ fn standalone_cleanup_keeps_timing_local_and_short_answers_intact() {
     fs::create_dir(&tools).unwrap();
     let mut paths = vec![tools.clone()];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    executable(
+    common::mock_uv(
         &tools.join("uv"),
-        r#"#!/bin/sh
-if [ "$1" = --version ]; then echo 'uv (fixture)'; exit 0; fi
-[ "$1" = run ] && [ "$2" = --script ] && [ "$3" = - ] || exit 2
-cat > received-helper.py
+        r#"cp "$LILACCAPS_FIXTURE_HELPER" "$FIXTURE_ROOT/received-helper.py"
+cp "$LILACCAPS_FIXTURE_HELPER.lock" "$FIXTURE_ROOT/received-helper.py.lock"
 printf '%s\n' '{"language":"en","duration":2,"duration_after_vad":1,"segments":[{"text":"yes","start":0.12,"end":1.5}],"words":[]}'
 "#,
     );
@@ -32,6 +30,12 @@ printf '%s\n' '{"language":"en","duration":2,"duration_after_vad":1,"segments":[
         &agent,
         r#"#!/usr/bin/env python3
 import json, pathlib, sys
+if sys.argv[1:] == ["exec", "--help"]:
+    print("--ignore-user-config --sandbox --ephemeral --skip-git-repo-check --config --output-schema --output-last-message --model")
+    sys.exit(0)
+if sys.argv[1:] == ["login", "status"]:
+    print("Logged in using ChatGPT")
+    sys.exit(0)
 prompt = json.loads(sys.stdin.read().split("Input JSON:\n", 1)[1])
 assert all(key not in json.dumps(prompt) for key in ['"start_ms"', '"end_ms"'])
 cue_id = prompt["cues"][0]["cue_id"]
@@ -90,6 +94,7 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text(j
         let mut command = fixture.command();
         command
             .env("PATH", &tool_path)
+            .env("FIXTURE_ROOT", &fixture.0)
             .arg("transcribe")
             .arg(input)
             .arg("--config-path")
@@ -115,6 +120,10 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text(j
     assert_eq!(
         fs::read(fixture.0.join("received-helper.py")).unwrap(),
         include_bytes!("../python/faster_whisper_helper.py")
+    );
+    assert_eq!(
+        fs::read(fixture.0.join("received-helper.py.lock")).unwrap(),
+        include_bytes!("../python/faster_whisper_helper.py.lock")
     );
     assert!(result.status.success(), "{stderr}");
     assert!(stderr.contains("cleanup_review_issues = 2"), "{stderr}");

@@ -421,6 +421,8 @@ fn transcribe_with_faster_whisper(
         .model
         .path
         .as_deref()
+        .map(std::path::absolute)
+        .transpose()?
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.model.id.clone());
     let output = faster_whisper::transcribe(
@@ -469,10 +471,8 @@ fn transcribe_with_faster_whisper(
         output.duration_cs as f64 / 100.0
     );
     eprintln!(
-        "transcribe_cue_timing = strategy={cue_timing} timed_words={} word_timed_windows={} fallback_windows={}",
-        selected.word_count,
-        usize::from(selected.word_segments > 0),
-        usize::from(selected.fallback_segments > 0)
+        "transcribe_cue_timing = strategy={cue_timing} timed_words={} word_timed_segments={} fallback_segments={}",
+        selected.word_count, selected.word_segments, selected.fallback_segments
     );
     Ok(DecodedTranscript {
         review_issues: quality::faster_review(

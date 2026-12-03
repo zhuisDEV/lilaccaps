@@ -51,9 +51,10 @@ fn noisy_media(fixture: &Fixture) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    let uv = fixture.0.join("uv");
-    fs::write(&uv, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit 0; fi\ncat \"$WORKFLOW_FIXTURE/helper.json\"\n").unwrap();
-    fs::set_permissions(uv, fs::Permissions::from_mode(0o700)).unwrap();
+    common::mock_uv(
+        &fixture.0.join("uv"),
+        r#"cat "$WORKFLOW_FIXTURE/helper.json""#,
+    );
 }
 
 fn run_mock(fixture: &Fixture, args: &[&str]) -> Output {
@@ -152,8 +153,20 @@ fn zero_cues_with_noisy_coverage_gaps_preserve_existing_captions_and_resume_offl
     assert_eq!(status(&fixture), first);
     success(run_mock(
         &fixture,
-        &["workflow", "resume", "job", "--subs", "source.srt"],
+        &[
+            "workflow",
+            "resume",
+            "job",
+            "--subs",
+            "source.srt",
+            "--subs-reviewed",
+        ],
     ));
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(fixture.0.join("job/source-0001/review.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipt["generation_passes"], 0);
+    assert_eq!(receipt["review_mode"], "provided_reviewed");
     let imported = status(&fixture);
     assert_eq!(imported["state"], "review_required");
     assert!(imported["issues"].as_array().unwrap().iter().any(|issue| {

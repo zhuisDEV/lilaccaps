@@ -5,7 +5,7 @@ use crate::workflow::{self, WorkflowStatus};
 
 pub fn run(args: WorkflowArgs) -> Result<()> {
     let status = match args.command {
-        WorkflowCommand::Start(args) => workflow::start(args)?,
+        WorkflowCommand::Start(args) => workflow::start(*args)?,
         WorkflowCommand::Resume(args) => workflow::resume(args)?,
         WorkflowCommand::Status(args) => {
             let status = workflow::status(&args.project)?;

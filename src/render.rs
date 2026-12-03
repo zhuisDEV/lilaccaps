@@ -54,7 +54,7 @@ impl BurninStyle {
         !self.line_order.is_empty() && !self.line_styles.is_empty()
     }
 
-    fn uses_overlay_renderer(&self) -> bool {
+    pub(crate) fn uses_overlay_renderer(&self) -> bool {
         self.has_line_overrides()
             || self.line_spacing.is_some()
             || self.colour.is_some()
