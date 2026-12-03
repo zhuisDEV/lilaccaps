@@ -170,8 +170,52 @@ fn special_characters_in_subtitle_paths_preserve_the_rendered_frames() {
     let special = fixture.0.join("Brian's [cut],semi;colon:back\\slash.srt");
     fs::copy(&plain, &special).unwrap();
     let expected = burnin(&fixture, &plain, "plain.mp4", &[]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&expected).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let existing = fixture.0.join("special.mp4");
+        fs::write(&existing, "old render").unwrap();
+        fs::set_permissions(existing, fs::Permissions::from_mode(0o640)).unwrap();
+    }
     let actual = burnin(&fixture, &special, "special.mp4", &[]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&actual).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
     assert_eq!(frame_digest(&actual, "0"), frame_digest(&expected, "0"));
+}
+
+#[test]
+fn zero_opacity_makes_native_text_outline_and_shadow_invisible() {
+    let fixture = video_fixture();
+    let output = fixture.0.join("transparent.mp4");
+    let report = success(
+        fixture
+            .command()
+            .arg("watermark")
+            .arg(fixture.0.join("input.mp4"))
+            .args([
+                "--text",
+                "LILAC",
+                "--opacity",
+                "0",
+                "--outline-width",
+                "2",
+                "--output",
+            ])
+            .arg(&output),
+    );
+    assert!(String::from_utf8_lossy(&report.stdout).contains("renderer = ffmpeg-drawtext"));
+    let plain = reference(&fixture, "null");
+    assert_eq!(frame_digest(&output, "0"), frame_digest(&plain, "0"));
 }
 
 #[test]
@@ -279,5 +323,136 @@ fn overlay_rendering_preserves_imported_millisecond_boundaries() {
     assert!(
         caption_pixel_count(&rounded_output, 23) > 100,
         "the early-onset negative control must visibly fail the 230ms check"
+    );
+}
+
+#[test]
+fn standalone_line_spacing_increases_the_visible_gap_by_the_configured_pixels() {
+    let fixture = video_fixture();
+    let config = fixture.0.join("config.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let subtitles = fixture.0.join("input.srt");
+    fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:00,400\nMMMM\nMMMM\n").unwrap();
+    let gap = |spacing| {
+        fs::write(
+            &config,
+            format!("{original}\n[burnin]\nline_spacing = {spacing}\n"),
+        )
+        .unwrap();
+        let video = burnin(&fixture, &subtitles, &format!("gap-{spacing}.mp4"), &[]);
+        let pixels = success(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&video)
+                .args(["-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"]),
+        )
+        .stdout;
+        let ink: Vec<usize> = pixels
+            .as_chunks::<640>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.iter().filter(|&&v| v > 205).count() > 4)
+            .map(|(y, _)| y)
+            .collect();
+        ink.windows(2)
+            .map(|rows| rows[1] - rows[0] - 1)
+            .max()
+            .expect("two visible text lines")
+    };
+    let small = gap(2);
+    let large = gap(18);
+    assert!(
+        (15..=17).contains(&(large as isize - small as isize)),
+        "gaps {small}, {large}"
+    );
+}
+
+#[test]
+fn styled_burnin_renders_over_1230_cues_through_one_timed_stream() {
+    use std::fmt::Write;
+    let fixture = video_fixture();
+    let video = fixture.0.join("input.mp4");
+    success(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=gray:s=640x360:r=1/100:d=2600",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&video),
+    );
+    // Forty-one minutes of actual two-second cues would formerly require a
+    // 133,339-byte graph argument. A sparse primary video keeps the test quick.
+    let timestamp = |cue: usize| format!("00:{:02}:{:02},000", cue * 2 / 60, cue * 2 % 60);
+    let mut captions = String::new();
+    for i in 0..1250 {
+        let text = if i % 2 == 0 { "LIGHT" } else { "second" };
+        writeln!(
+            captions,
+            "{}\n{} --> {}\n{text}\n",
+            i + 1,
+            timestamp(i),
+            timestamp(i + 1)
+        )
+        .unwrap();
+    }
+    // Imported captions may extend beyond the primary video. Its frame count
+    // must still govern output, including when there are no active captions.
+    captions.push_str("1251\n00:50:00,000 --> 00:50:10,000\nPast the video.\n");
+    let subtitles = fixture.0.join("many.srt");
+    fs::write(&subtitles, captions).unwrap();
+    let output = burnin(&fixture, &subtitles, "many.mp4", &["--colour", "white"]);
+    let probe = success(
+        Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp_time",
+                "-of",
+                "json",
+            ])
+            .arg(&output),
+    );
+    let frames: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let times: Vec<f64> = frames["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| {
+            frame["best_effort_timestamp_time"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    let expected: Vec<f64> = (0..26).map(|index| f64::from(index * 100)).collect();
+    assert_eq!(
+        times, expected,
+        "every source frame must decode in presentation order"
+    );
+    for frame in [0, 15, 24] {
+        assert!(
+            caption_pixel_count(&output, frame) > 100,
+            "missing caption at frame {frame}"
+        );
+    }
+    assert_eq!(
+        caption_pixel_count(&output, 25),
+        0,
+        "final caption outlived its end"
     );
 }

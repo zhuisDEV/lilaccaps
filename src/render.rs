@@ -1,16 +1,17 @@
+mod timeline;
+
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use crate::fonts::resolve_font_path;
-use crate::media::{
-    ass_colour, ensure_ffmpeg_available, ffmpeg_supports_filter, subtitles_filter, video_size,
-};
+use crate::media::magick_text::{literal_text_args, render_magick_text};
+use crate::media::{ass_colour, ensure_ffmpeg_available, ffmpeg_supports_filter, subtitles_filter};
 use crate::runtime::{MAGICK_DEPENDENCY, ScopedTempPath, ensure_dependency, tmp_dir};
 use crate::subtitles::{SrtCue, parse_srt_file};
+use crate::verification::render_video_format;
 use crate::watermark::{
     WatermarkSource, WatermarkStyle, convert_image_watermark, image_needs_conversion,
     normalized_opacity, render_text_watermark_image, text_filter,
@@ -101,7 +102,7 @@ struct TextLayerSpec<'a> {
     stroke_colour: &'a str,
     stroke_width: Option<u32>,
     point_size: u32,
-    text_source: &'a str,
+    text: &'a str,
     wrap_width: u32,
 }
 
@@ -142,18 +143,24 @@ pub fn burn_in_subtitles_with_watermark(
             image.display()
         );
     }
+    let format = render_video_format(video)?;
     let native_subtitles = !style.uses_overlay_renderer() && ffmpeg_supports_filter("subtitles")?;
     let work_dir = ScopedTempPath::directory(&tmp_dir(runtime_home), "render")?;
     let overlays = if native_subtitles {
-        Vec::new()
+        None
     } else {
         ensure_dependency(MAGICK_DEPENDENCY)?;
         let cues = parse_srt_file(subs)?;
         if cues.is_empty() {
             bail!("subtitle file contained no cues: {}", subs.display());
         }
-        let (width, height) = video_size(video)?;
-        render_overlay_images(work_dir.path(), width, height, &cues, style)?
+        Some(timeline::render(
+            work_dir.path(),
+            format.width,
+            format.height,
+            &cues,
+            style,
+        )?)
     };
     let native_filter = native_subtitles.then(|| {
         subtitles_filter(
@@ -187,8 +194,9 @@ pub fn burn_in_subtitles_with_watermark(
     let rendered = render_composite(
         video,
         output,
+        &format.time_base,
         native_filter.as_deref(),
-        &overlays,
+        overlays.as_deref(),
         prepared.as_ref(),
     );
     if let Err(error) = rendered {
@@ -198,8 +206,9 @@ pub fn burn_in_subtitles_with_watermark(
             render_composite(
                 video,
                 output,
+                &format.time_base,
                 native_filter.as_deref(),
-                &overlays,
+                overlays.as_deref(),
                 prepared.as_ref(),
             )
             .with_context(|| {
@@ -288,36 +297,7 @@ fn prepare_watermark<'a>(
     }
 }
 
-fn render_overlay_images(
-    work_dir: &Path,
-    width: u32,
-    height: u32,
-    cues: &[SrtCue],
-    style: &BurninStyle,
-) -> Result<Vec<(SrtCue, PathBuf)>> {
-    let mut overlays = Vec::with_capacity(cues.len());
-
-    for (sequence, cue) in cues.iter().enumerate() {
-        let image_path = work_dir.join(format!("cue-{sequence:04}-{}.png", cue.index));
-        let image_target = format!("PNG32:{}", image_path.display());
-        let status = render_overlay_image(work_dir, width, height, cue, style, &image_target)
-            .with_context(|| format!("failed to start ImageMagick for cue {}", cue.index))?;
-
-        if !status.success() {
-            bail!(
-                "ImageMagick failed while rendering subtitle cue {}",
-                cue.index
-            );
-        }
-
-        overlays.push((cue.clone(), image_path));
-    }
-
-    Ok(overlays)
-}
-
 fn render_overlay_image(
-    work_dir: &Path,
     width: u32,
     height: u32,
     cue: &SrtCue,
@@ -326,13 +306,11 @@ fn render_overlay_image(
 ) -> Result<std::process::ExitStatus> {
     let lines = cue.text.lines().collect::<Vec<_>>();
     let mut command = Command::new("magick");
-    let mut caption_files = Vec::new();
     let default_point_size = style.size.unwrap_or_else(|| point_size_for_height(height));
     let wrap_width = subtitle_wrap_width(width);
 
-    if style.has_line_overrides() && lines.len() > 1 {
+    if style.has_line_overrides() || (style.line_spacing.is_some() && lines.len() > 1) {
         for (index, line) in lines.iter().enumerate() {
-            let text_source = caption_text_source(work_dir, line, &mut caption_files)?;
             let line_style = line_style_for_index(style, index);
             let font_path =
                 resolve_font_path(line_style.font.as_deref().or(style.font.as_deref()), line)?;
@@ -343,22 +321,24 @@ fn render_overlay_image(
                 .or(style.colour.as_deref())
                 .unwrap_or("white");
             let point_size = line_style.size.or(style.size).unwrap_or(default_point_size);
-            let vertical_padding = style
-                .line_spacing
-                .unwrap_or_else(|| multiline_line_padding(point_size));
+            // Add the configured gap once, between adjacent label layers.
+            if index > 0 {
+                let gap = style
+                    .line_spacing
+                    .unwrap_or_else(|| 2 * multiline_line_padding(point_size));
+                if gap > 0 {
+                    command.args(["(", "-size", &format!("1x{gap}"), "xc:none", ")"]);
+                }
+            }
             append_text_with_shadow(
                 &mut command,
                 &font_path,
                 fill_colour,
                 point_size,
-                &text_source,
+                line,
                 wrap_width,
                 style,
             )
-            .arg("-bordercolor")
-            .arg("none")
-            .arg("-border")
-            .arg(format!("0x{vertical_padding}"))
             .arg(")");
         }
 
@@ -369,7 +349,6 @@ fn render_overlay_image(
             .arg("center")
             .arg("-append");
     } else {
-        let text_source = caption_text_source(work_dir, &cue.text, &mut caption_files)?;
         let font_path = resolve_font_path(style.font.as_deref(), &cue.text)?;
         let font_path = font_path.to_string_lossy();
         let fill_colour = style.colour.as_deref().unwrap_or("white");
@@ -378,14 +357,14 @@ fn render_overlay_image(
             &font_path,
             fill_colour,
             default_point_size,
-            &text_source,
+            &cue.text,
             wrap_width,
             style,
         )
         .arg(")");
     }
 
-    Ok(command
+    command
         .arg("-gravity")
         .arg("south")
         .arg("-background")
@@ -395,9 +374,8 @@ fn render_overlay_image(
         .arg("-gravity")
         .arg("south")
         .arg("-splice")
-        .arg("0x40")
-        .arg(image_target)
-        .status()?)
+        .arg("0x40");
+    render_magick_text(command.get_args(), image_target)
 }
 
 fn append_text_with_shadow<'a>(
@@ -405,7 +383,7 @@ fn append_text_with_shadow<'a>(
     font_path: &str,
     fill_colour: &str,
     point_size: u32,
-    text_source: &str,
+    text: &str,
     wrap_width: u32,
     style: &BurninStyle,
 ) -> &'a mut Command {
@@ -415,7 +393,7 @@ fn append_text_with_shadow<'a>(
         font_path,
         fill_colour,
         point_size,
-        text_source,
+        text,
         wrap_width,
         &style.outline,
     );
@@ -440,7 +418,7 @@ fn append_text_label(
     font_path: &str,
     fill_colour: &str,
     point_size: u32,
-    text_source: &str,
+    text: &str,
     wrap_width: u32,
     outline: &OutlineStyle,
 ) {
@@ -454,7 +432,7 @@ fn append_text_label(
                 stroke_colour: outline.colour.as_deref().unwrap_or("black"),
                 stroke_width: Some(outline.width),
                 point_size,
-                text_source,
+                text,
                 wrap_width,
             },
         );
@@ -470,7 +448,7 @@ fn append_text_label(
             stroke_colour: "none",
             stroke_width: None,
             point_size,
-            text_source,
+            text,
             wrap_width,
         },
     );
@@ -514,33 +492,17 @@ fn label_layer_args(spec: TextLayerSpec<'_>) -> Vec<String> {
         spec.point_size.to_string(),
         "-size".to_string(),
         format!("{}x", spec.wrap_width),
-        spec.text_source.to_string(),
     ]);
+    args.extend(literal_text_args("caption", spec.text));
     args
-}
-
-fn caption_text_source(
-    work_dir: &Path,
-    text: &str,
-    files: &mut Vec<ScopedTempPath>,
-) -> Result<String> {
-    let file = ScopedTempPath::file(work_dir, "caption-text", Some("txt"));
-    fs::write(file.path(), text).with_context(|| {
-        format!(
-            "failed to write temporary caption text {}",
-            file.path().display()
-        )
-    })?;
-    let source = format!("caption:@{}", file.path().display());
-    files.push(file);
-    Ok(source)
 }
 
 fn render_composite(
     video: &Path,
     output: &Path,
+    video_time_base: &str,
     native_subtitles: Option<&str>,
-    overlays: &[(SrtCue, PathBuf)],
+    overlay_timeline: Option<&Path>,
     watermark: Option<&PreparedWatermark<'_>>,
 ) -> Result<()> {
     let mut command = Command::new("ffmpeg");
@@ -566,14 +528,14 @@ fn render_composite(
             graph.push(format!("[{previous}]{subtitles}[captioned]"));
             previous = "captioned".to_string();
         }
-        for (index, (cue, image)) in overlays.iter().enumerate() {
-            command.arg("-i").arg(image);
-            let input = index + 1;
-            let start = cue.start_ms as f64 / 1000.0;
-            let end = cue.end_ms as f64 / 1000.0;
-            let next = format!("caption{index}");
-            graph.push(format!("[{input}:v]format=rgba[ov{index}];[{previous}][ov{index}]overlay=0:0:enable='between(t,{start:.3},{end:.3})'[{next}]"));
-            previous = next;
+        if let Some(timeline) = overlay_timeline {
+            command
+                .args(["-f", "concat", "-safe", "0", "-i"])
+                .arg(timeline);
+            graph.push(format!(
+                "[1:v]format=rgba[cues];[{previous}][cues]overlay=0:0:eof_action=pass[captioned]"
+            ));
+            previous = "captioned".to_string();
         }
         match watermark {
             Some(PreparedWatermark::Text { text, style }) => {
@@ -585,7 +547,7 @@ fn render_composite(
             }
             Some(PreparedWatermark::Image { path, style, .. }) => {
                 command.arg("-i").arg(path);
-                let input = overlays.len() + 1;
+                let input = if overlay_timeline.is_some() { 2 } else { 1 };
                 let resize = if style.size == 0 {
                     String::new()
                 } else {
@@ -612,6 +574,11 @@ fn render_composite(
             "0:a?",
             "-c:v",
             "libx264",
+            // Keep sub-frame stream offsets and variable source frame timestamps.
+            "-fps_mode:v",
+            "passthrough",
+            "-enc_time_base:v",
+            video_time_base,
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -737,12 +704,15 @@ mod tests {
             stroke_colour: "black",
             stroke_width: Some(2),
             point_size: 42,
-            text_source: "caption:@/tmp/caption.txt",
+            text: "caption content",
             wrap_width: 1152,
         });
 
         assert!(args.windows(2).any(|items| items == ["-size", "1152x"]));
-        assert!(args.iter().any(|arg| arg == "caption:@/tmp/caption.txt"));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "caption:%[option:lilaccaps-text]")
+        );
         assert!(!args.iter().any(|arg| arg.starts_with("label:")));
     }
 

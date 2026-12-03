@@ -5,78 +5,81 @@ description: Use lilaccaps to transcribe media, review and translate captions wi
 
 # LilacCaps
 
-Use the installed CLI for media work. For a complete captioning task, prefer the v1 `workflow`
-commands. Keep the user's requested stopping point: an SRT request stops at captions; rendering
-requires the user's requested scope to include burn-in. The workflow's review checkpoint records
-review of exact files; it does not require asking again when the user has already authorised
-rendering and the necessary review has been completed.
+Use the installed CLI. For a complete captioning task, use `lilaccaps workflow` to keep review
+evidence alongside the captions. Stop at the SRT for caption-only requests. If the user authorised
+burn-in, finish the review, record acceptance and render within that scope.
 
-## Find the environment
+## Environment and upgrades
 
-- Full manual: [README.md](README.md), or the [repository manual](https://github.com/zhuisDEV/lilaccaps#readme).
-- Runtime/config: `~/.lilac/lilaccaps/lilaccaps.toml`, overridden by `LILACCAPS_HOME` or `--config-path`.
-- Models and watermark presets: `models/` and `watermarks/` under the configured runtime home.
-- Preserve the configured `agent.skill_path`; it may belong to Codex or OpenClaw.
-- Check `lilaccaps workflow --help` before using v1 commands with an older installation.
-- Building or updating v1 requires Rust 1.89 or newer; update the toolchain first if necessary.
-- Use `lilaccaps status` or `doctor` when readiness is uncertain; `--version` also checks for a newer stable release.
-- `doctor --fix` and dependency updates target macOS/Homebrew. On externally managed systems,
-  use `lilaccaps update --skip-dependencies` when an update is requested.
-- Older Linux updaters through 1.0.0 can replace the binary and then report `failed to resolve the
-  installed executable`. Verify the newly installed version, then finish with `lilaccaps install`
-  using the same config path. Version 1.0.1 fixes subsequent self-updates.
+- Read the [local manual](README.md) or the [repository manual](https://github.com/zhuisDEV/lilaccaps#readme).
+- The default config is `~/.lilac/lilaccaps/lilaccaps.toml`. Use `--config-path` to select another file.
+  `LILACCAPS_HOME` overrides runtime storage, including the `models/` and `watermarks/` directories.
+  Preserve the configured `agent.skill_path` for Codex or OpenClaw.
+- Use `lilaccaps doctor` to check prerequisites and `lilaccaps status` for installation health.
+- When the user requests an upgrade, run `lilaccaps update`, then check the first line of
+  `lilaccaps --version`. This release reports `lilaccaps 1.1.0`. Building requires Rust 1.89+
+  and CMake. Use `--skip-dependencies` to skip managed Homebrew updates and pass
+  `--config-path` if the user has a custom configuration. Linux package management is separate.
 
 ## Caption project
 
 ```bash
-lilaccaps workflow start input.mp4 --project captions --engine faster-whisper --model large-v3-turbo --to zh-hans --watermark lilac
+lilaccaps workflow start input.mp4 --project captions --to zh-hans
 lilaccaps workflow status captions --json
 ```
 
-The watermark must already exist; omit `--watermark` when none is requested. `--to` is optional;
-with a target only the translated captions are selected for rendering. Use `--subs input.srt` to
-reuse an existing transcript. Supply names and terminology with `--context-file glossary.txt`
-(at most 32,000 characters and 64 KiB). Engine/model/language otherwise use existing configuration.
-Faster-whisper requires `uv` and may download its model on first use.
+Omit `--to` for source captions only. With a target, the translated SRT is selected for rendering.
+Use `--subs input.srt` to import existing captions, `--watermark NAME` to copy a saved preset, or
+`--context-file glossary.txt` to supply names and terminology (up to 32,000 characters and 64 KiB).
+The configured engine is used by default. For faster-whisper, add
+`--engine faster-whisper --model large-v3-turbo`. It requires `uv` and may download the model.
 
-The workflow keeps raw captions, numbered revisions, agent reports, and `review.md`, then stops at
-`review_required`. Generation and verification are separate Codex calls with stable cue IDs, neighbouring cues and
-joined source utterances. Translation defaults to Luna generation and Terra verification; configure
-`translate.review_model` and `translate.review_reasoning_effort` independently when needed. They send subtitle text and glossary context using the existing ChatGPT login;
-they do not send the recording. They consume account usage separately.
+Source review and translation each have a generation and a verification pass. They send caption
+text, glossary and review evidence through the existing Codex ChatGPT login. Audio and video stay
+local. Each pass uses account capacity. A successful project stops at `review_required` with
+numbered revisions, agent reports and `review.md`.
 
 ### Perform the review
 
-1. Read `review.md`, both source and selected SRT, and the per-revision `review.json` files.
-2. Check names, numbers/currency magnitudes, negation, sentence continuations, duplicated or omitted
-   meaning, and target-language naturalness. Number checks are heuristic. An empty issue list is not proof.
-3. Check uncertain ASR wording against the recording when possible. Text-only model review cannot
-   establish what was spoken; preserve unresolved uncertainty and state what could not be verified.
-4. Inspect short cues and wrapping. Keep target IDs and millisecond timestamps aligned to the source.
-   Edit the selected SRT as needed. If source captions change after translation, run `workflow resume`
-   to create a new target revision; older translations and manual edits are retained.
-5. When review is complete and rendering is in scope, record an honest note and render:
+1. Use `lilaccaps workflow status captions --json` to find the source and selected SRTs, the review
+   file and current issues. Read `review.md` and the `review.json` beside each caption revision.
+2. Check names, amounts and currencies, who did what, negation, sentence continuations and natural
+   target-language phrasing. Listen to uncertain wording and local second-listen alternatives.
+   For `coverage_gap`, listen at the media timestamps. The interval can contain only a bracketed
+   annotation, and its cue ID is a pointer. Record any uncertainty that listening cannot resolve.
+3. If there are zero cues, `no_speech` and `coverage_review_required` are resumable states.
+   Inspect any reported intervals, then use `lilaccaps workflow resume captions --subs checked.srt`
+   to import checked captions or `lilaccaps workflow resume captions --transcribe` to retry recognition.
+4. Edit the numbered SRTs as needed. Check wrapping and short cues, and keep target IDs and
+   millisecond timings aligned with the source. After editing the source of a translation,
+   run `lilaccaps workflow resume captions` for a new target revision. Recheck current issues
+   with `lilaccaps workflow status captions --json`.
+5. When review is complete and rendering is in scope, note the checks actually performed and any
+   remaining uncertainty. Acceptance acknowledges outstanding issues for the current files.
 
 ```bash
 lilaccaps workflow accept captions --note "Describe the checks performed and remaining uncertainty."
 lilaccaps workflow render captions --font "Noto Sans CJK SC" --size 32
 ```
 
-Use a font installed on the computer. Native FFmpeg/libass size uses ASS script units: `32` is twice
-its usual SRT default `16`, not 32 screen pixels. ImageMagick overlays use point size. SRT itself
-stores no font size. The default black outline width is `2`.
+Use an installed font or `--font auto`. Native FFmpeg/libass sizes use ASS script units.
+ImageMagick overlays use point sizes. The default black outline width is `2`.
 
-Rendering combines captions and the saved watermark in one successful encode, copies audio, and
-verifies dimensions/duration/available frame counts, audio packets and strict full decode before
-publishing. Inspect representative rendered frames, including the longest caption, for clipping,
+Rendering combines captions and any saved watermark in one successful encode. Before publication
+it verifies dimensions, duration, decoded frame counts, audio packet data and timing, and a full decode. Inspect representative rendered frames, including the longest caption, for clipping,
 placement and watermark appearance. Technical checks do not replace visual or linguistic review.
 Report the final paths and verification limits. Caption/watermark edits invalidate earlier acceptance.
 Use a new `--output` path when rendering another copy; existing output files are preserved.
+If a removable-volume copy is interrupted, the latest `render-*/verification.json` identifies the
+verified candidate and its SHA-256. Recover it to a fresh filename and check the digest.
 
 `workflow resume` finishes missing stages after an error. It does not redo a completed source pass
 when only translation failed. Use `resume --review-source` to review current source captions again,
 or `resume --retranslate` to generate a new target revision after changing model settings.
-`workflow status --json` gives paths, issues and the next action.
+For custom runtime or agent settings, pass the user's trusted local `--config-path` again on
+resume or render. A legacy `input_required` state needs the original SRT via `resume --subs`
+or an explicit choice to run ASR via `resume --transcribe`.
+Prior revisions and manual edits remain in their numbered directories.
 
 ## Reusable watermark
 

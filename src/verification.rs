@@ -19,9 +19,16 @@ pub struct VideoMetadata {
     pub width: u32,
     pub height: u32,
     pub duration_seconds: f64,
+    #[serde(default)]
+    pub start_seconds: f64,
+    pub video_start_seconds: Option<f64>,
     pub video_codec: String,
     pub video_stream_count: usize,
     pub frame_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_frame_count: Option<u64>,
+    #[serde(default)]
+    pub video_time_base: String,
     pub frames_per_second: Option<f64>,
     pub audio_streams: Vec<AudioStreamMetadata>,
 }
@@ -67,6 +74,7 @@ struct Probe {
 #[derive(Deserialize)]
 struct ProbeFormat {
     duration: Option<String>,
+    start_time: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,15 +84,55 @@ struct ProbeStream {
     codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    #[serde(default)]
+    side_data_list: Vec<StreamSideData>,
     nb_frames: Option<String>,
+    time_base: Option<String>,
     avg_frame_rate: Option<String>,
+    start_time: Option<String>,
     sample_rate: Option<String>,
     channels: Option<u32>,
     channel_layout: Option<String>,
 }
 
-/// Read container metadata without decoding the video or materialising packets.
-pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
+#[derive(Deserialize)]
+struct StreamSideData {
+    rotation: Option<i32>,
+}
+
+impl Probe {
+    fn first_video(&self) -> Result<&ProbeStream> {
+        self.streams
+            .iter()
+            .find(|stream| stream.codec_type == "video")
+            .context("media contains no video stream")
+    }
+}
+
+impl ProbeStream {
+    fn display_dimensions(&self) -> Result<(u32, u32)> {
+        let width = self
+            .width
+            .filter(|value| *value > 0)
+            .context("video has no usable width")?;
+        let height = self
+            .height
+            .filter(|value| *value > 0)
+            .context("video has no usable height")?;
+        // FFmpeg applies display-matrix rotation before our caption filters.
+        let rotation = self
+            .side_data_list
+            .iter()
+            .find_map(|data| data.rotation)
+            .unwrap_or(0);
+        Ok(match rotation.rem_euclid(360) {
+            90 | 270 => (height, width),
+            _ => (width, height),
+        })
+    }
+}
+
+fn read_probe(path: &Path) -> Result<Probe> {
     if !path.is_file() {
         bail!(
             "video input does not exist or is not a regular file: {}",
@@ -95,30 +143,61 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
     let mut command = Command::new("ffprobe");
     command.args([
         "-v", "error", "-show_entries",
-        "stream=index,codec_type,codec_name,width,height,nb_frames,avg_frame_rate,sample_rate,channels,channel_layout:format=duration",
+        "stream=index,codec_type,codec_name,width,height,nb_frames,time_base,avg_frame_rate,start_time,sample_rate,channels,channel_layout:stream_side_data=rotation:format=duration,start_time",
         "-of", "json",
     ]).arg(path).stdin(Stdio::null()).stdout(Stdio::piped());
     let output = captured_metadata(&mut command)?;
-    let probe: Probe = serde_json::from_slice(&output).with_context(|| {
+    serde_json::from_slice(&output).with_context(|| {
         format!(
             "ffprobe returned invalid video metadata for {}",
             path.display()
         )
-    })?;
-    let videos: Vec<_> = probe
-        .streams
-        .iter()
-        .filter(|stream| stream.codec_type == "video")
-        .collect();
-    let video = videos.first().context("media contains no video stream")?;
-    let width = video
-        .width
-        .filter(|value| *value > 0)
-        .context("video has no usable width")?;
-    let height = video
-        .height
-        .filter(|value| *value > 0)
-        .context("video has no usable height")?;
+    })
+}
+
+pub(crate) struct RenderVideoFormat {
+    pub width: u32,
+    pub height: u32,
+    pub time_base: String,
+}
+
+impl ProbeStream {
+    fn render_format(&self) -> Result<RenderVideoFormat> {
+        let (width, height) = self.display_dimensions()?;
+        let clock = self
+            .time_base
+            .as_deref()
+            .context("video has no stream time base")?;
+        let (num, den) = clock.split_once('/').context("invalid video time base")?;
+        let num: u32 = num.parse()?;
+        let den: u32 = den.parse()?;
+        if num == 0 || den == 0 {
+            bail!("invalid zero video time base");
+        }
+        // Preserve the source clock up to 90 kHz. Finer output clocks can make
+        // sparse H.264 B-frame offsets unreadable in FFmpeg 7's MOV demuxer.
+        let time_base = if u64::from(den) > 90_000 * u64::from(num) {
+            "1/90000".to_owned()
+        } else {
+            clock.to_owned()
+        };
+        Ok(RenderVideoFormat {
+            width,
+            height,
+            time_base,
+        })
+    }
+}
+
+pub(crate) fn render_video_format(path: &Path) -> Result<RenderVideoFormat> {
+    read_probe(path)?.first_video()?.render_format()
+}
+
+/// Read container metadata without decoding the video or materialising packets.
+pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
+    let probe = read_probe(path)?;
+    let video = probe.first_video()?;
+    let (width, height) = video.display_dimensions()?;
     let duration_seconds = probe
         .format
         .duration
@@ -130,15 +209,26 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata> {
         width,
         height,
         duration_seconds,
+        start_seconds: finite_seconds(probe.format.start_time.as_deref()).unwrap_or(0.0),
+        video_start_seconds: finite_seconds(video.start_time.as_deref()),
         video_codec: video
             .codec_name
             .clone()
             .unwrap_or_else(|| "unknown".to_string()),
-        video_stream_count: videos.len(),
+        video_stream_count: probe
+            .streams
+            .iter()
+            .filter(|stream| stream.codec_type == "video")
+            .count(),
         frame_count: video
             .nb_frames
             .as_deref()
             .and_then(|value| value.parse().ok()),
+        decoded_frame_count: None,
+        video_time_base: video
+            .time_base
+            .clone()
+            .context("video has no stream time base")?,
         frames_per_second: video.avg_frame_rate.as_deref().and_then(parse_rate),
         audio_streams: probe
             .streams
@@ -168,8 +258,8 @@ pub fn verify_rendered_video(
     candidate: &Path,
     runtime_home: &Path,
 ) -> Result<VerificationReport> {
-    let source_metadata = probe_video(source)?;
-    let output_metadata = probe_video(candidate)?;
+    let mut source_metadata = probe_video(source)?;
+    let mut output_metadata = probe_video(candidate)?;
     if (source_metadata.width, source_metadata.height)
         != (output_metadata.width, output_metadata.height)
     {
@@ -202,15 +292,16 @@ pub fn verify_rendered_video(
             duration_tolerance
         );
     }
-    let frame_count_preserved = match (source_metadata.frame_count, output_metadata.frame_count) {
-        (Some(source), Some(output)) => {
-            if source != output {
-                bail!("render verification failed: frame count changed from {source} to {output}");
-            }
-            Some(true)
-        }
-        _ => None,
-    };
+    // FFmpeg rebases inputs to the container start. Compare both the first
+    // video frame and every copied audio timestamp on that shared timeline.
+    let origin_shift = source_metadata.start_seconds - output_metadata.start_seconds;
+    if let (Some(source), Some(output)) = (
+        source_metadata.video_start_seconds,
+        output_metadata.video_start_seconds,
+    ) && (source - output - origin_shift).abs() > PACKET_TIMESTAMP_TOLERANCE
+    {
+        bail!("render verification failed: video start changed relative to the media timeline");
+    }
     if source_metadata.audio_streams.len() != output_metadata.audio_streams.len() {
         bail!(
             "render verification failed: audio stream count changed from {} to {}",
@@ -238,7 +329,7 @@ pub fn verify_rendered_video(
         let output_manifest = temporary.path().join("output-audio.txt");
         write_audio_packets(source, ordinal, &source_manifest)?;
         write_audio_packets(candidate, ordinal, &output_manifest)?;
-        let packet_count = compare_audio_packets(&source_manifest, &output_manifest)
+        let packet_count = compare_audio_packets(&source_manifest, &output_manifest, origin_shift)
             .with_context(|| format!("render verification failed for audio stream {ordinal}"))?;
         audio.push(AudioVerification {
             source_stream_index: source_stream.index,
@@ -248,8 +339,11 @@ pub fn verify_rendered_video(
             timestamps_preserved: true,
         });
     }
+    let progress = temporary.path().join("decode-progress.txt");
     let mut decode = Command::new("ffmpeg");
     decode
+        .arg("-progress")
+        .arg(&progress)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -260,10 +354,51 @@ pub fn verify_rendered_video(
             "-i",
         ])
         .arg(candidate)
-        .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"])
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-fps_mode:v",
+            "passthrough",
+            "-enc_time_base:v",
+            &output_metadata.video_time_base,
+            "-f",
+            "null",
+            "-",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     checked_command(&mut decode, "render verification full decode")?;
+    let output_frames = decoded_progress_frames(BufReader::new(File::open(progress)?))?;
+    let mut count = Command::new("ffprobe");
+    count
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames:stream_side_data=",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(source)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    let source_count = captured_metadata(&mut count)?;
+    let source_frames = std::str::from_utf8(&source_count)?
+        .trim()
+        .parse::<u64>()
+        .context("could not count the source's presented video frames")?;
+    if source_frames == 0 || source_frames != output_frames {
+        bail!(
+            "render verification failed: source decoded {source_frames} video frames, output decoded {output_frames}"
+        );
+    }
+    source_metadata.decoded_frame_count = Some(source_frames);
+    output_metadata.decoded_frame_count = Some(output_frames);
     Ok(VerificationReport {
         schema_version: 1,
         source: source_metadata,
@@ -271,11 +406,37 @@ pub fn verify_rendered_video(
         dimensions_preserved: true,
         duration_preserved: true,
         duration_tolerance_seconds: duration_tolerance,
-        frame_count_preserved,
+        frame_count_preserved: Some(true),
         audio,
         packet_timestamp_tolerance_seconds: PACKET_TIMESTAMP_TOLERANCE,
         full_decode_passed: true,
     })
+}
+
+fn decoded_progress_frames(reader: impl BufRead) -> Result<u64> {
+    let mut frames = None;
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(value) = line.strip_prefix("frame=") {
+            frames = Some(
+                value
+                    .trim()
+                    .parse::<u64>()
+                    .context("invalid FFmpeg decoded frame count")?,
+            );
+        }
+        if line == "progress=end" {
+            return frames.context("no decoded video frame count in final FFmpeg progress");
+        }
+        if line == "progress=continue" {
+            frames = None;
+        }
+    }
+    bail!("FFmpeg did not report a completed decode")
+}
+
+fn finite_seconds(value: Option<&str>) -> Option<f64> {
+    value?.parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
 fn parse_rate(value: &str) -> Option<f64> {
@@ -376,7 +537,7 @@ fn read_packet(reader: &mut impl BufRead) -> Result<Option<Packet>> {
     }
 }
 
-fn compare_audio_packets(source: &Path, candidate: &Path) -> Result<u64> {
+fn compare_audio_packets(source: &Path, candidate: &Path, origin_shift: f64) -> Result<u64> {
     let mut source = BufReader::new(File::open(source)?);
     let mut candidate = BufReader::new(File::open(candidate)?);
     let mut count = 0;
@@ -390,15 +551,16 @@ fn compare_audio_packets(source: &Path, candidate: &Path) -> Result<u64> {
                         "audio packet {count} data changed; audio must be copied without re-encoding"
                     );
                 }
-                for (label, source, candidate) in [
-                    ("PTS", source.pts, candidate.pts),
-                    ("DTS", source.dts, candidate.dts),
-                    ("duration", source.duration, candidate.duration),
+                for (label, source, candidate, shift) in [
+                    ("PTS", source.pts, candidate.pts, origin_shift),
+                    ("DTS", source.dts, candidate.dts, origin_shift),
+                    ("duration", source.duration, candidate.duration, 0.0),
                 ] {
                     let equal = match (source, candidate) {
                         (None, None) => true,
                         (Some(source), Some(candidate)) => {
-                            (source - candidate).abs() <= PACKET_TIMESTAMP_TOLERANCE + f64::EPSILON
+                            (source - candidate - shift).abs()
+                                <= PACKET_TIMESTAMP_TOLERANCE + f64::EPSILON
                         }
                         _ => false,
                     };

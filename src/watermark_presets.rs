@@ -1,8 +1,7 @@
 //! Portable watermark definitions with owned image/font assets.
 //!
-//! A new directory reserves a name without replacing existing data. The manifest
-//! is published last with an exclusive hard link, so readers only use complete
-//! presets. Deletion inspects the owned layout and never follows symlinks.
+//! A reservation protects each public name. Complete staged directories are
+//! published together, so readers only use complete presets. Deletion inspects the owned layout and never follows symlinks.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -13,7 +12,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::runtime::ScopedTempPath;
+use crate::runtime::{ScopedTempPath, is_appledouble, publish_new_directory};
 use crate::watermark::{WatermarkSource, WatermarkStyle, normalized_opacity};
 
 const FORMAT_VERSION: u32 = 1;
@@ -88,12 +87,14 @@ pub fn list(runtime_home: &Path) -> Result<Vec<SavedWatermark>> {
         return Ok(Vec::new());
     }
     let mut presets = Vec::new();
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
+    for entry in data_entries(&root)? {
         let name = entry.file_name();
         let name = name
             .to_str()
             .context("watermark preset name is not UTF-8")?;
+        if name.starts_with(".watermark-prepare-") {
+            continue;
+        }
         validate_name(name)?;
         checked_directory(&entry.path(), false)?;
         // A save in progress has reserved the name but has not published its
@@ -114,8 +115,8 @@ pub fn remove(runtime_home: &Path, name: &str) -> Result<()> {
     let directory = runtime_home.join("watermarks").join(name);
     // Loading checks the version, source paths, ownership marker, and exact
     // directory layout before any file is removed.
-    load_directory(&directory, Some(name))?;
-    remove_owned_directory(&directory)
+    let preset = load_directory(&directory, Some(name))?;
+    remove_owned_directory(&preset)
 }
 
 /// Make a job-owned copy that survives removal or replacement of a global preset.
@@ -140,69 +141,52 @@ fn save_directory(
         .parent()
         .context("preset directory has no parent")?;
     checked_directory(parent, true)?;
-    fs::create_dir(directory).with_context(|| {
+    let staging = ScopedTempPath::directory(parent, "watermark-prepare")?;
+    let staged = staging.path();
+    write_new(&staged.join(MARKER), MARKER_CONTENTS.as_bytes())?;
+    fs::create_dir(staged.join("assets"))?;
+    let stored_source = match &source {
+        WatermarkSource::Text(text) => StoredSource::Text { text: text.clone() },
+        WatermarkSource::Image(image) => {
+            let extension = image_extension(image)?;
+            let asset = format!("assets/image.{extension}");
+            copy_asset(image, &staged.join(&asset))?;
+            StoredSource::Image { asset }
+        }
+    };
+    let mut stored_style = style.clone();
+    stored_style.colour = stored_style.colour.trim().to_string();
+    stored_style.outline_colour = stored_style.outline_colour.trim().to_string();
+    let mut font_asset = None;
+    if let Some(font) = style.font.as_deref() {
+        if looks_like_font_path(font) || Path::new(font).exists() {
+            let extension = font_extension(Path::new(font))?;
+            let asset = format!("assets/font.{extension}");
+            copy_asset(Path::new(font), &staged.join(&asset))?;
+            stored_style.font = None;
+            font_asset = Some(asset);
+        } else {
+            stored_style.font = Some(font.trim().to_string());
+        }
+    }
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        name: name.to_string(),
+        source: stored_source,
+        style: stored_style,
+        font_asset,
+    };
+    write_new(
+        &staged.join(MANIFEST),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    publish_new_directory(staged, directory).with_context(|| {
         format!(
-            "cannot create watermark preset {}; names and snapshot directories must be new",
+            "cannot publish watermark preset {}; names and snapshot directories must be new",
             directory.display()
         )
     })?;
-    let mut created = Vec::new();
-    let result = (|| -> Result<()> {
-        write_new(
-            &directory.join(MARKER),
-            MARKER_CONTENTS.as_bytes(),
-            &mut created,
-        )?;
-        fs::create_dir(directory.join("assets"))?;
-        let stored_source = match &source {
-            WatermarkSource::Text(text) => StoredSource::Text { text: text.clone() },
-            WatermarkSource::Image(image) => {
-                let extension = image_extension(image)?;
-                let asset = format!("assets/image.{extension}");
-                copy_asset(image, &directory.join(&asset), &mut created)?;
-                StoredSource::Image { asset }
-            }
-        };
-        let mut stored_style = style.clone();
-        stored_style.colour = stored_style.colour.trim().to_string();
-        stored_style.outline_colour = stored_style.outline_colour.trim().to_string();
-        let mut font_asset = None;
-        if let Some(font) = style.font.as_deref() {
-            if looks_like_font_path(font) || Path::new(font).exists() {
-                let extension = font_extension(Path::new(font))?;
-                let asset = format!("assets/font.{extension}");
-                copy_asset(Path::new(font), &directory.join(&asset), &mut created)?;
-                stored_style.font = None;
-                font_asset = Some(asset);
-            } else {
-                stored_style.font = Some(font.trim().to_string());
-            }
-        }
-        let manifest = Manifest {
-            format_version: FORMAT_VERSION,
-            name: name.to_string(),
-            source: stored_source,
-            style: stored_style,
-            font_asset,
-        };
-        let json = serde_json::to_vec_pretty(&manifest)?;
-        let temporary = ScopedTempPath::file(directory, "preset", Some("json"));
-        write_new(temporary.path(), &json, &mut created)?;
-        fs::hard_link(temporary.path(), directory.join(MANIFEST))
-            .context("failed to publish watermark preset manifest without overwriting")?;
-        created.push(directory.join(MANIFEST));
-        Ok(())
-    })();
-    if let Err(error) = result {
-        // Only remove files this invocation created. Unknown files prevent
-        // directory removal; no recursive deletion can escape the preset.
-        for path in created.iter().rev() {
-            let _ = fs::remove_file(path);
-        }
-        let _ = fs::remove_dir(directory.join("assets"));
-        let _ = fs::remove_dir(directory);
-        return Err(error);
-    }
+    staging.keep();
     load_directory(directory, Some(name))
 }
 
@@ -465,14 +449,13 @@ fn validate_image(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_asset(source: &Path, destination: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
+fn copy_asset(source: &Path, destination: &Path) -> Result<()> {
     checked_regular_file(source, MAX_ASSET_BYTES)?;
     let mut input = File::open(source)?.take(MAX_ASSET_BYTES + 1);
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)?;
-    created.push(destination.to_path_buf());
     if std::io::copy(&mut input, &mut output)? > MAX_ASSET_BYTES {
         bail!("watermark asset grew beyond its size limit while copying");
     }
@@ -480,9 +463,8 @@ fn copy_asset(source: &Path, destination: &Path, created: &mut Vec<PathBuf>) -> 
     Ok(())
 }
 
-fn write_new(path: &Path, bytes: &[u8], created: &mut Vec<PathBuf>) -> Result<()> {
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    created.push(path.to_path_buf());
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -613,9 +595,9 @@ fn validate_layout(directory: &Path, expected_assets: &BTreeSet<String>) -> Resu
 }
 
 fn entry_names(directory: &Path) -> Result<BTreeSet<String>> {
-    fs::read_dir(directory)?
+    data_entries(directory)?
+        .into_iter()
         .map(|entry| {
-            let entry = entry?;
             entry
                 .file_name()
                 .into_string()
@@ -624,20 +606,63 @@ fn entry_names(directory: &Path) -> Result<BTreeSet<String>> {
         .collect()
 }
 
-fn remove_owned_directory(directory: &Path) -> Result<()> {
+/// macOS stores extended attributes as paired AppleDouble files on exFAT.
+/// They are volume metadata, separate from the portable preset definition.
+pub(crate) fn data_entries(directory: &Path) -> Result<Vec<fs::DirEntry>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !is_appledouble(&entry.path())? {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn remove_paired_metadata(path: &Path) -> Result<()> {
+    let mut name = std::ffi::OsString::from("._");
+    name.push(
+        path.file_name()
+            .context("owned preset path has no filename")?,
+    );
+    let sidecar = path.with_file_name(name);
+    if fs::symlink_metadata(&sidecar).is_ok() && is_appledouble(&sidecar)? {
+        fs::remove_file(sidecar)?;
+    }
+    Ok(())
+}
+
+fn remove_owned_directory(preset: &SavedWatermark) -> Result<()> {
+    let directory = &preset.directory;
     validate_marker(directory)?;
     let assets = directory.join("assets");
     checked_directory(&assets, false)?;
-    for entry in fs::read_dir(&assets)? {
-        let path = entry?.path();
-        checked_regular_file(&path, MAX_ASSET_BYTES)?;
+    // Delete only the paths verified against the manifest. A new file added
+    // concurrently must survive even when it prevents removal of the directory.
+    let mut files = Vec::new();
+    if let WatermarkSource::Image(path) = &preset.source {
+        files.push(path.as_path());
     }
-    for entry in fs::read_dir(&assets)? {
-        fs::remove_file(entry?.path())?;
+    if let Some(font) = preset.style.font.as_deref().map(Path::new)
+        && font.parent() == Some(assets.as_path())
+    {
+        files.push(font);
     }
+    for file in &files {
+        checked_regular_file(file, MAX_ASSET_BYTES)?;
+    }
+    for file in files {
+        remove_paired_metadata(file)?;
+        fs::remove_file(file)?;
+    }
+    remove_paired_metadata(&assets)?;
     fs::remove_dir(&assets)?;
-    fs::remove_file(directory.join(MANIFEST))?;
-    fs::remove_file(directory.join(MARKER))?;
+    for name in [MANIFEST, MARKER] {
+        let path = directory.join(name);
+        remove_paired_metadata(&path)?;
+        fs::remove_file(path)?;
+    }
+    remove_paired_metadata(directory)?;
     fs::remove_dir(directory)?;
     Ok(())
 }
@@ -880,6 +905,16 @@ mod tests {
             assert!(remove(root.path(), "lilac").is_err());
             assert_eq!(fs::read_to_string(&outside).unwrap(), "keep me");
         }
+    }
+
+    #[test]
+    fn file_added_after_preset_validation_survives_removal() {
+        let root = fixture();
+        let preset = save(root.path(), "lilac", &text(), &style()).unwrap();
+        let foreign = preset.directory.join("assets/notes.txt");
+        fs::write(&foreign, b"added after validation").unwrap();
+        assert!(remove_owned_directory(&preset).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"added after validation");
     }
 
     #[test]

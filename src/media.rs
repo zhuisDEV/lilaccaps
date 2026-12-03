@@ -1,3 +1,5 @@
+pub(crate) mod magick_text;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -11,9 +13,11 @@ pub fn ensure_ffmpeg_available() -> Result<()> {
     Ok(())
 }
 
-pub fn extract_audio_to_wav(input: &Path, output: &Path) -> Result<()> {
+/// Extract the selected audio track and return its start on the media timeline in centiseconds.
+pub fn extract_audio_to_wav(input: &Path, output: &Path) -> Result<i64> {
     ensure_ffmpeg_available()?;
 
+    let mono_pcm = ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"];
     let output_result = Command::new("ffmpeg")
         .arg("-hide_banner")
         .arg("-loglevel")
@@ -22,13 +26,19 @@ pub fn extract_audio_to_wav(input: &Path, output: &Path) -> Result<()> {
         .arg("-i")
         .arg(input)
         .arg("-vn")
-        .arg("-ac")
-        .arg("1")
-        .arg("-ar")
-        .arg("16000")
-        .arg("-c:a")
-        .arg("pcm_s16le")
+        // Keep real gaps inside the track. A leading container delay belongs on
+        // the final cues, otherwise the ASR model can assign speech to the gap.
+        .args([
+            "-af",
+            "atrim=start=0,asetpts=PTS-STARTPTS,aresample=16000:async=1:min_hard_comp=0.01:first_pts=0",
+        ])
+        .args(mono_pcm)
         .arg(output)
+        // WAV cannot store the original PTS. A one-frame PCM checksum stream
+        // gives us the first retained PTS from the same FFmpeg audio selection.
+        .args(["-vn", "-sn", "-dn", "-af", "atrim=start=0", "-frames:a", "1"])
+        .args(mono_pcm)
+        .args(["-avoid_negative_ts", "disabled", "-f", "framecrc", "pipe:1"])
         .output()
         .with_context(|| {
             format!(
@@ -54,7 +64,21 @@ pub fn extract_audio_to_wav(input: &Path, output: &Path) -> Result<()> {
         );
     }
 
-    Ok(())
+    let timing = std::str::from_utf8(&output_result.stdout)?;
+    if !timing.lines().any(|line| line.trim() == "#tb 0: 1/16000") {
+        bail!("ffmpeg returned an unexpected audio timestamp time base");
+    }
+    // framecrc columns begin with the stream index, DTS and PTS.
+    let pts: i64 = timing
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .and_then(|line| line.split(',').nth(2))
+        .context("ffmpeg did not return a timestamp for the first audio frame")?
+        .trim()
+        .parse()
+        .context("invalid first audio timestamp from ffmpeg")?;
+    // Each centisecond spans 160 samples at 16 kHz.
+    Ok(pts.max(0).saturating_add(80) / 160)
 }
 
 pub fn subtitles_filter(
@@ -210,32 +234,6 @@ pub fn ffmpeg_supports_filter(name: &str) -> Result<bool> {
     Ok(stdout
         .lines()
         .any(|line| line.contains(&format!(" {name} "))))
-}
-
-pub fn video_size(path: &Path) -> Result<(u32, u32)> {
-    let output = Command::new("ffprobe")
-        .arg("-v")
-        .arg("error")
-        .arg("-select_streams")
-        .arg("v:0")
-        .arg("-show_entries")
-        .arg("stream=width,height")
-        .arg("-of")
-        .arg("csv=p=0:s=x")
-        .arg(path)
-        .output()
-        .with_context(|| format!("failed to probe video size for {}", path.display()))?;
-
-    if !output.status.success() {
-        bail!("ffprobe failed while probing {}", path.display());
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let (width, height) = raw
-        .split_once('x')
-        .ok_or_else(|| anyhow::anyhow!("unexpected ffprobe video size output: {raw}"))?;
-
-    Ok((width.parse()?, height.parse()?))
 }
 
 #[cfg(test)]

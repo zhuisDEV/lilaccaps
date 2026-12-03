@@ -157,7 +157,21 @@ mod tests {
         fs::create_dir_all(&tools).unwrap();
         fs::create_dir_all(root.join("settings")).unwrap();
         let installed = bin.join("lilaccaps");
-        fs::copy(std::env::current_exe().unwrap(), &installed).unwrap();
+        let current = std::env::current_exe().unwrap();
+        if fs::hard_link(&current, &installed).is_err() {
+            // Across filesystems, keep the writable descriptor in a separate
+            // process. A concurrent test child could otherwise inherit it and
+            // make Linux reject exec of the new file with ETXTBSY.
+            let copied = Command::new("cp")
+                .arg(&current)
+                .arg(&installed)
+                .status()
+                .unwrap();
+            assert!(
+                copied.success(),
+                "could not copy the updater test executable"
+            );
+        }
         let original_inode = fs::metadata(&installed).unwrap().ino();
         let config = root.join("settings/custom captions.toml");
         fs::write(&config, "custom configuration must remain unchanged\n").unwrap();

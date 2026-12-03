@@ -60,6 +60,8 @@ pub struct TranscribeConfig {
     pub engine: TranscribeEngine,
     #[serde(default = "default_transcribe_language")]
     pub language: String,
+    #[serde(default = "default_level_quiet_audio")]
+    pub level_quiet_audio: bool,
     #[serde(default)]
     pub segmentation: TranscribeSegmentationConfig,
     #[serde(default)]
@@ -267,6 +269,7 @@ pub fn default_config() -> Result<Config> {
         transcribe: TranscribeConfig {
             engine: TranscribeEngine::default(),
             language: default_transcribe_language(),
+            level_quiet_audio: default_level_quiet_audio(),
             segmentation: TranscribeSegmentationConfig::default(),
             cues: TranscribeCueConfig::default(),
             cleanup: TranscribeCleanupConfig::default(),
@@ -294,6 +297,10 @@ pub fn default_runtime_home() -> Result<PathBuf> {
 
 pub fn default_transcribe_language() -> String {
     "auto".to_string()
+}
+
+fn default_level_quiet_audio() -> bool {
+    true
 }
 
 pub fn default_transcribe_chunk_seconds() -> u64 {

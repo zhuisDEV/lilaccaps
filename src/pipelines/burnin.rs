@@ -8,7 +8,10 @@ use crate::config::{
     BurninLineStyleConfig, BurninOutlineConfig, Config, default_burnin_outline_width, load_config,
 };
 use crate::render::{BurninStyle, LineStyle, OutlineStyle, burn_in_subtitles};
-use crate::runtime::{ScopedTempPath, ensure_parent_dir, parent_dir, paths_refer_to_same_file};
+use crate::runtime::{
+    ScopedTempPath, ensure_parent_dir, parent_dir, paths_refer_to_same_file,
+    preserve_destination_permissions,
+};
 
 #[derive(Debug, Clone)]
 pub struct BurninOutput {
@@ -101,7 +104,8 @@ pub fn run(request: BurninRequest) -> Result<BurninOutput> {
     })?;
 
     let extension = output.extension().and_then(|value| value.to_str());
-    let temporary = ScopedTempPath::file(parent_dir(&output), "burnin-output", extension);
+    let (temporary, _) =
+        ScopedTempPath::private_file(parent_dir(&output), "burnin-output", extension)?;
     let renderer = burn_in_subtitles(
         &loaded.paths.runtime_home,
         &video,
@@ -109,6 +113,7 @@ pub fn run(request: BurninRequest) -> Result<BurninOutput> {
         temporary.path(),
         &style,
     )?;
+    preserve_destination_permissions(temporary.path(), &output)?;
     temporary.persist(&output)?;
 
     Ok(BurninOutput {

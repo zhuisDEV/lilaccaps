@@ -297,6 +297,22 @@ pub struct WorkflowProjectArgs {
     pub project: PathBuf,
     #[arg(
         long,
+        help = "Trusted local runtime and agent configuration for this invocation"
+    )]
+    pub config_path: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "transcribe",
+        help = "Import this SRT after a zero-cue ASR result or when a legacy raw input is missing"
+    )]
+    pub subs: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Retry ASR after a zero-cue ASR result or select ASR for a missing legacy input"
+    )]
+    pub transcribe: bool,
+    #[arg(
+        long,
         help = "Run a new agent pass on the current source captions, keeping the previous revision"
     )]
     pub review_source: bool,
@@ -327,6 +343,8 @@ pub struct WorkflowAcceptArgs {
 #[derive(Debug, Clone, Args)]
 pub struct WorkflowRenderArgs {
     pub project: PathBuf,
+    #[arg(long, help = "Trusted local runtime configuration for this render")]
+    pub config_path: Option<PathBuf>,
     #[arg(long, help = "New output MP4 path (default: <project>/final.mp4)")]
     pub output: Option<PathBuf>,
     #[arg(long)]

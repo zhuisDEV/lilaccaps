@@ -117,15 +117,21 @@ pub(crate) fn run_codex(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // The npm Codex executable is a launcher for a native child. Give this request
-    // its own process group so cancellation stops both and any inherited children.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
     let started = Instant::now();
     let mut child = spawn_caption_agent(&mut process, started, timeout)?;
+    wait_for_caption_agent(&mut child, prompt, started, timeout)?;
+    fs::read_to_string(&output_path).map_err(|_| {
+        terminate_request(&mut child);
+        anyhow::anyhow!("Codex did not produce caption agent output")
+    })
+}
+
+fn wait_for_caption_agent(
+    child: &mut Child,
+    prompt: String,
+    started: Instant,
+    timeout: Duration,
+) -> Result<()> {
     let mut stdin = child.stdin.take().expect("piped caption agent stdin");
     let (sender, receiver) = std::sync::mpsc::channel();
     // Prompt delivery can block too; supervise it under the subprocess deadline.
@@ -136,19 +142,19 @@ pub(crate) fn run_codex(
     });
     let status = loop {
         if let Ok(Err(_)) = receiver.try_recv() {
-            terminate_request(&mut child);
+            terminate_request(child);
             bail!("failed to send caption agent prompt");
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(_) => {
-                terminate_request(&mut child);
+                terminate_request(child);
                 bail!("failed while waiting for caption agent");
             }
         }
         if started.elapsed() > timeout {
-            terminate_request(&mut child);
+            terminate_request(child);
             bail!(
                 "Codex caption agent timed out after {} seconds",
                 timeout.as_secs()
@@ -157,15 +163,12 @@ pub(crate) fn run_codex(
         std::thread::sleep(Duration::from_millis(25));
     };
     if !status.success() {
-        terminate_request(&mut child);
+        terminate_request(child);
         bail!(
             "Codex caption agent failed with {status}; check `codex login status`, model access, usage limits and CLI version"
         );
     }
-    fs::read_to_string(&output_path).map_err(|_| {
-        terminate_request(&mut child);
-        anyhow::anyhow!("Codex did not produce caption agent output")
-    })
+    Ok(())
 }
 
 fn spawn_caption_agent(
@@ -173,6 +176,12 @@ fn spawn_caption_agent(
     started: Instant,
     timeout: Duration,
 ) -> Result<Child> {
+    // Codex can be a launcher for a native child. Cancel the whole request group.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
     loop {
         if started.elapsed() >= timeout {
             bail!("Codex caption agent timed out while waiting for its executable");
@@ -365,53 +374,66 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn timeout_and_launcher_failure_stop_the_native_child_and_prevent_late_writes() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::{BufRead, BufReader};
+
         for fail_launcher in [false, true] {
             let runtime =
                 ScopedTempPath::directory(&std::env::temp_dir(), "caption-child-timeout").unwrap();
-            let command = runtime.path().join("mock-codex");
-            fs::write(&command, format!(r#"#!/usr/bin/env python3
-import pathlib, subprocess, sys, time
-root = pathlib.Path(__file__).parent
-sys.stdin.read()
-child = subprocess.Popen([sys.executable, "-c", "import pathlib,sys,time; time.sleep(1); pathlib.Path(sys.argv[1]).write_text('request still running')", str(root / "late-write")])
-(root / "child.pid").write_text(str(child.pid))
-if {fail_launcher}:
-    sys.exit(7)
-child.wait()
-"#, fail_launcher = if fail_launcher { "True" } else { "False" })).unwrap();
-            fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-            let error = run_codex(
-                runtime.path(),
-                command.to_str().unwrap(),
-                "test",
-                "medium",
-                "{}",
-                "prompt".into(),
-                Duration::from_millis(300),
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains(if fail_launcher {
-                "failed with"
-            } else {
-                "timed out"
-            }));
-            let child: libc::pid_t = fs::read_to_string(runtime.path().join("child.pid"))
-                .unwrap()
-                .parse()
+            // The PID line is a readiness signal. Start the cancellation check only once
+            // a real descendant exists, independent of scheduler or interpreter startup time.
+            let mut command = Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    r#"
+                    (while [ ! -e release ]; do sleep 0.05; done; echo late > late-write) &
+                    printf '%s\n' "$!"
+                    read -r prompt || :
+                    if [ "$1" = fail ]; then exit 7; fi
+                    wait
+                "#,
+                    "mock-codex",
+                    if fail_launcher { "fail" } else { "wait" },
+                ])
+                .current_dir(runtime.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let mut child =
+                spawn_caption_agent(&mut command, Instant::now(), Duration::from_secs(10)).unwrap();
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
                 .unwrap();
-            let running = child_is_running(child);
+            let pid: libc::pid_t = ready.trim().parse().expect("launcher announced its child");
+
+            let timeout = if fail_launcher {
+                Duration::from_secs(10)
+            } else {
+                Duration::ZERO
+            };
+            let error =
+                wait_for_caption_agent(&mut child, "prompt".into(), Instant::now(), timeout)
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains(if fail_launcher {
+                    "failed with"
+                } else {
+                    "timed out"
+                }),
+                "{error}"
+            );
+            let running = child_is_running(pid);
+            fs::write(runtime.path().join("release"), "").unwrap();
             if running {
-                // Avoid leaving a request alive even when this regression fails.
+                // Clean up the fixture even if group cancellation regresses.
                 unsafe {
-                    libc::kill(child, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
                 }
             }
             assert!(
                 !running,
                 "launcher child is still running after request cancellation"
             );
-            std::thread::sleep(Duration::from_millis(1_050));
             assert!(!runtime.path().join("late-write").exists());
         }
     }

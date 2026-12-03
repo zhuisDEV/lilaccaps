@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::runtime::{ScopedTempPath, ensure_parent_dir, parent_dir, paths_refer_to_same_file};
+use crate::runtime::{
+    ScopedTempPath, ensure_parent_dir, parent_dir, paths_refer_to_same_file,
+    preserve_destination_permissions,
+};
 use crate::watermark::{
     WatermarkPosition, WatermarkSource, WatermarkStyle, apply_watermark, normalized_opacity,
 };
@@ -100,8 +103,10 @@ pub fn run_with_style(
     })?;
 
     let extension = output.extension().and_then(|value| value.to_str());
-    let temporary = ScopedTempPath::file(parent_dir(&output), "watermark-output", extension);
+    let (temporary, _) =
+        ScopedTempPath::private_file(parent_dir(&output), "watermark-output", extension)?;
     let renderer = apply_watermark(&video, temporary.path(), &source, &style)?;
+    preserve_destination_permissions(temporary.path(), &output)?;
     temporary.persist(&output)?;
 
     Ok(WatermarkOutput {

@@ -39,6 +39,7 @@ jobs:
         run: |
           uvx ruff check python
           uvx ty check python
+          python3 -m unittest discover -s python
           uv run --script python/faster_whisper_helper.py --audio python/faster_whisper_helper.py --model large-v3-turbo --download-root "${RUNNER_TEMP}/lilaccaps-model-check" --check
 
       - name: Installer checks

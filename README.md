@@ -4,29 +4,22 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/language-Rust-orange.svg)](https://rust-lang.org/)
 
-`lilaccaps` is a Rust CLI for agent-reviewed captions and video rendering.
-**v1** adds resumable caption projects with agent review and reusable watermarks.
-Existing commands remain available for individual steps:
-
-1. transcribe local video or audio into subtitle files
-2. translate an existing subtitle file into one or more target languages
-3. burn an existing subtitle file into a video
-4. apply a text or image watermark to a video
+`lilaccaps` transcribes local recordings, reviews and translates subtitles with Codex, and renders
+captioned video. **v1.1.0** improves recognition of quiet passages, flags possible missed speech and carries unresolved
+findings through source review, translation and acceptance. Existing installations can upgrade with
+`lilaccaps update`. [Upgrade instructions](#update)
 
 ## Caption projects
 
-Use a caption project to transcribe, review, translate and render without managing intermediate
-filenames yourself. Generation and verification are separate Codex requests. The workflow stops
-with reviewable captions before rendering.
+A project records the raw transcript, source review and optional translation. Generation and
+verification use separate Codex requests. Check your login with `codex login status` before
+starting. Review the captions and record acceptance before rendering.
 
 ```bash
-# Save once; image presets also retain a copy of the image and any explicit font file.
-lilaccaps watermark-preset save lilac --text LILAC --position top-right --size 48 --opacity 0.7 --margin 40
-
-lilaccaps workflow start input.mp4 --project input.captions --engine faster-whisper --model large-v3-turbo --to zh-hans --watermark lilac
+lilaccaps workflow start input.mp4 --project input.captions --to zh-hans
 lilaccaps workflow status input.captions --json
 
-# Inspect review.md and the selected SRT; edit captions as needed.
+# Read input.captions/review.md, listen to flagged intervals and review the selected SRT.
 lilaccaps workflow accept input.captions --note "Checked names, amounts and uncertain phrases against the recording."
 lilaccaps workflow render input.captions --font "Noto Sans CJK SC" --size 32
 ```
@@ -40,33 +33,48 @@ audio or that every phrase is correct.
   and 64 KiB). This text goes to Codex together with the captions.
 - `--to` is optional. With a target, only that translated SRT is selected for rendering; otherwise
   the reviewed source is selected. Standalone `translate` still supports multilingual output.
-- Engine, model, language and style use the existing config, with explicit CLI overrides. The
-  example chooses the higher-quality faster-whisper model; it needs `uv` and may download its model.
+- The example uses your configured transcription engine. Add `--engine faster-whisper --model large-v3-turbo`
+  to use the optional `uv` backend, or `--watermark NAME` to copy a saved watermark into the project.
 - `workflow resume <project>` retries missing stages. Completed source review is reused after a
   failed translation. Source edits create a new target revision; older translations and manual
   edits stay on disk. Editing a target's timing requires keeping it aligned with the source.
   Use `resume --review-source` for a new source agent pass, or `resume --retranslate` to retry
   translation after adjusting a project's model settings; both keep prior revisions.
+- Review executables, runtime storage and custom ASR model paths come from your local settings.
+  If you started with a custom config, pass the same trusted file with `--config-path` when
+  resuming or rendering. The project snapshot supplies caption settings such as language and model ID.
+- If an older project reports `input_required`, use `workflow resume <project> --subs original.srt`
+  to restore its imported captions, or `workflow resume <project> --transcribe` to run ASR.
+- A zero-cue project stays at `no_speech` or `coverage_review_required` until you choose a new input.
+  For `coverage_review_required`, listen to the media intervals listed in `review.md`. Use
+  `lilaccaps workflow resume input.captions --subs checked.srt` to supply captions or
+  `lilaccaps workflow resume input.captions --transcribe` to rerun recognition.
 - `workflow accept` records the current captions, watermark assets, review note and acknowledged
   issues. Later edits invalidate that acceptance. Nothing renders implicitly.
 - `workflow render` burns the selected captions and watermark in one successful video encode,
-  copies all audio tracks, checks dimensions/duration/available frame counts, compares audio packet
-  data and timestamps, and fully decodes the candidate before publishing a new output file.
-  Existing output paths are rejected. Inspect the final video for clipping, placement and appearance.
+  copies all audio tracks, checks dimensions and duration, and compares audio packet data and
+  timing relative to the media origin. It counts decoded source frames and fully decodes the
+  candidate before publishing a new output file.
+  A retry recognises an already published output by its saved verification and hash. Unrelated
+  existing outputs are protected. Inspect the final video for clipping, placement and appearance.
+- On volumes such as macOS exFAT, the new output can be visible while the verified video is
+  being copied. If copying stops, open the latest `render-*/verification.json` in the project.
+  It records the complete candidate's path and SHA-256. Copy that candidate to a fresh filename
+  and check its SHA-256 against the record before using it.
 
 Projects retain `raw.srt`, numbered source/target revisions with `captions.srt` and `review.json`,
 `review.md`, a config snapshot, an optional independent watermark copy, and rendering evidence.
-`project.json` records checkpoints and SHA-256 fingerprints. Edit caption files, not the raw
-checkpoint or generated agent reports. `workflow status --json` reports the exact selected paths,
-review issues and next action. Invalid or changed source media makes the command fail.
+`project.json` records checkpoints and SHA-256 fingerprints. Edit the numbered revision’s
+`captions.srt`. Run `lilaccaps workflow status input.captions --json` for the selected paths,
+current issues and next action. Invalid or changed source media makes the command fail.
 
 ### Reusable watermark library
 
 ```bash
 lilaccaps watermark-preset save logo --image logo.png --size 180 --position top-right
 lilaccaps watermark-preset list --json
-lilaccaps watermark-preset show lilac --json
-lilaccaps watermark input.mp4 --preset lilac --output branded.mp4
+lilaccaps watermark-preset show logo --json
+lilaccaps watermark input.mp4 --preset logo --output branded.mp4
 lilaccaps watermark-preset remove logo
 ```
 
@@ -81,20 +89,24 @@ font family names still depend on fonts installed on the rendering computer.
 
 Every requested cue ID must occur exactly once; response order does not control alignment.
 Original IDs and millisecond timestamps are copied by Rust. Requests use bounded batches with
-neighbouring cues and joined source utterances. A separate, stronger verification model checks
+neighbouring cues and joined source utterances. A separate verification pass checks
 meaning, comparison direction, negation, numbers, names and sentence continuations. Invalid structured
 responses retry and split into smaller batches; execution, authentication and timeout failures stop
 immediately. Completed workflow stages remain resumable.
 
-Number checks recognise digits and common English/Chinese quantities, including equivalent
-`20 trillion` and `20万亿`; they are heuristics, not comprehensive linguistic validation. Remaining
-issues and uncertain ASR wording stay visible. Text review cannot resolve inaudible speech or prove
-transcription accuracy. Short cues are flagged for review; their timings are preserved.
+Review keeps the raw wording, unresolved findings and glossary across revisions. The bilingual
+reviewer sees source uncertainties and any alternative wording from a local second listen.
+Checks flag changes to quantities, currencies and their owners, and recognisable untranslated
+sentences. Equivalent forms such as `20 trillion` and `20万亿` are supported. Listen to any
+`coverage_gap` at its reported media timestamps, including passages containing only a bracketed
+credit or description. After edits, run `lilaccaps workflow status input.captions --json` before
+accepting the current captions and acknowledging any remaining uncertainty.
 
 The integration uses authenticated, ephemeral, read-only `codex exec` with structured outputs.
 See the official [non-interactive Codex documentation](https://learn.chatgpt.com/docs/non-interactive-mode).
-It sends caption text and the supplied glossary, not source audio/video, and uses the existing
-ChatGPT login. No new API key is required. Generation and verification use account usage separately.
+It sends caption text, the supplied glossary, review findings and available alternative readings
+through the existing ChatGPT login. Audio and video stay local. Generation and verification use
+account usage separately.
 
 The command model stays explicit:
 
@@ -125,7 +137,7 @@ The command model stays explicit:
   `large-v3`/`large-v3-turbo`, Silero VAD, and word timestamps
 - Optional conservative Codex text cleanup that preserves cue count, order, and timing and rejects
   malformed results and retains source wording when unsafe rewrites are proposed
-- Streamed, atomic model downloads and atomic media/subtitle outputs
+- Streamed, atomic model downloads and staged subtitle and video outputs
 - Runtime health checks through `lilaccaps status`
 - Automatic Homebrew dependency refresh during `lilaccaps update`
 - Repo-root `SKILL.md` quick start plus this README as the full manual
@@ -140,18 +152,15 @@ The command model stays explicit:
 
 ## Requirements
 
-- Rust 1.89 or newer with `cargo` (validated locally with Rust 1.95)
+- Rust 1.89 or newer with `cargo`
 - `ffmpeg`
 - `ffprobe`
 - `cmake`
 - ImageMagick `magick`
-- a recent authenticated `codex` CLI supporting `--ignore-user-config` for translation
-  (reuses your Codex app ChatGPT login; live-tested with Codex CLI 0.147.0)
 
-Optional transcription tools:
-
-- `uv` for the `faster-whisper` engine; the pinned helper environment is created on demand
-- an authenticated `codex` CLI for `transcribe.cleanup.enabled = true` or `--cleanup`
+Caption projects, translation and optional transcription cleanup use an authenticated `codex`
+CLI supporting `--ignore-user-config`. Check the existing ChatGPT login with `codex login status`.
+The optional faster-whisper engine uses `uv` to create its pinned helper environment on demand.
 
 For native `burnin` rendering, prefer an `ffmpeg` build that includes the `subtitles` or
 `ass` filters through `libass`. On macOS with Homebrew, `ffmpeg-full` is the reliable option.
@@ -171,39 +180,7 @@ brew install uv
 
 ## Install
 
-### Upgrade an existing installation to v1
-
-v1 requires Rust 1.89 or newer for project file locking. If Rust is managed with rustup, refresh
-the stable toolchain first; otherwise update Rust with your package manager:
-
-```bash
-rustup update stable
-```
-
-On macOS with managed Homebrew dependencies:
-
-```bash
-lilaccaps update
-lilaccaps --version
-```
-
-On Linux or a system where dependencies are managed separately:
-
-```bash
-lilaccaps update --skip-dependencies
-lilaccaps --version
-```
-
-The updater installs the latest stable GitHub release from its tag. Existing settings and caption
-timing defaults are retained; new translation verification settings use their defaults when omitted.
-Generated skills and manuals are refreshed. Customised skills are preserved and may need the new
-workflow instructions copied from this repository's [SKILL.md](./SKILL.md).
-
-**Upgrading an older Linux installation:** versions through 1.0.0 can install the new binary and then
-report `failed to resolve the installed executable` during setup refresh. Confirm the new version
-with `lilaccaps --version`, then run `lilaccaps install` to finish setup, keeping the same
-`--config-path` if one was supplied. Version **1.0.1** fixes this for subsequent updates by retaining
-the destination path before replacing the running executable.
+For an existing installation, follow the [upgrade instructions](#update).
 
 ### New installation
 
@@ -212,21 +189,17 @@ An explicit `OPENCLAW_HOME` selects its skill directory instead. Existing `agent
 settings and customised skills are preserved. Generated skills and their generated manuals
 are refreshed together.
 
-Recommended: install globally from the GitHub repo and repair/install mapped macOS dependencies:
+Install v1.1.0 on macOS with managed Homebrew dependencies.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zhuisDEV/lilaccaps/main/install.sh | sh -s -- --fix
+curl -fsSL https://raw.githubusercontent.com/zhuisDEV/lilaccaps/v1.1.0/install.sh | sh -s -- --tag v1.1.0 --fix
 ```
 
-The remote installer is the recommended install path. It installs the `lilaccaps` binary with
-Cargo and then runs `lilaccaps install` to initialize the runtime config, model directory, and
-skill bootstrap files. It invokes the exact binary Cargo installed, so the first install also works
-when Cargo's bin directory is not yet on `PATH`.
-
-To leave system dependencies untouched, omit `--fix`:
+The script builds the tagged release with Cargo, then runs the installed binary to initialise
+the runtime, model and skill. On Linux and systems with externally managed dependencies, omit `--fix`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zhuisDEV/lilaccaps/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zhuisDEV/lilaccaps/v1.1.0/install.sh | sh -s -- --tag v1.1.0
 ```
 
 Set `LILACCAPS_INSTALL_ROOT` to an absolute path to use a Cargo install root other than
@@ -234,11 +207,11 @@ Set `LILACCAPS_INSTALL_ROOT` to an absolute path to use a Cargo install root oth
 installed binary uses the root containing its `bin` directory, so later updates and uninstalls
 keep targeting that installation. Development builds fall back to `CARGO_HOME` or `~/.cargo`.
 
-If you prefer not to pipe a remote script into `sh`, run the same primary install directly:
+You can also install the same release directly with Cargo on macOS.
 
 ```bash
 brew install ffmpeg-full cmake imagemagick
-cargo install --git https://github.com/zhuisDEV/lilaccaps.git --locked --force lilaccaps
+cargo install --git https://github.com/zhuisDEV/lilaccaps.git --tag v1.1.0 --locked --force lilaccaps
 "${CARGO_HOME:-$HOME/.cargo}/bin/lilaccaps" install
 ```
 
@@ -281,48 +254,27 @@ After installation, `lilaccaps status` reports:
 
 ## Update
 
-Check the installed version and whether a newer stable release is available:
-
-```bash
-lilaccaps --version
-```
-
-The installed version is always printed first. When the release check confirms a newer semantic
-version, the command also prints `new_version` and recommends `lilaccaps update`. The release check
-uses a short timeout and fails open, so offline or unavailable GitHub access never prevents the
-installed version from being reported.
-
-Update lilaccaps and its managed runtime dependencies:
+Upgrade an existing installation to the latest stable GitHub release and verify the installed version.
 
 ```bash
 lilaccaps update
+lilaccaps --version
 ```
 
-On macOS with Homebrew, the update flow refreshes package metadata, installs or upgrades
-`ffmpeg-full`, `cmake`, and `imagemagick`, relinks `ffmpeg-full`, validates every dependency,
-installs the latest stable lilaccaps release, and runs the new binary's install validation to
-refresh generated bootstrap/skill files. This repairs ABI mismatches such as an
-older ffmpeg binary referring to a removed x265 dynamic library.
+The updater builds the release tag with Cargo and runs the new binary’s setup. It requires
+Rust 1.89 or newer and CMake. With macOS Homebrew it also refreshes `ffmpeg-full`, `cmake` and
+`imagemagick`. On Linux it skips system package updates. To leave system dependencies under
+your own management, use `lilaccaps update --skip-dependencies`. For a custom configuration,
+pass the same `--config-path /path/to/lilaccaps.toml` to `update`.
 
-Skip system dependency updates when they are managed separately:
+Check the first line of `lilaccaps --version` for the installed version. It reads `lilaccaps 1.1.0`
+for this release. Version checks can also report a newer release when GitHub is reachable.
+Setup refreshes generated skill and manual files and preserves local edits. Projects created
+with earlier releases can be reopened with `lilaccaps workflow status <project> --json`.
 
-```bash
-lilaccaps update --skip-dependencies
-```
-
-Rust crate dependencies are compiled into lilaccaps and locked by each release. They are
-updated and tested when a new lilaccaps release is prepared, not rewritten on an end-user
-machine at runtime.
-
-`update` also migrates managed config defaults when an upstream preview is retired. Explicit
-custom values remain configurable in `lilaccaps.toml`.
-
-This initializes:
-
-- `~/.lilac/lilaccaps/lilaccaps.toml`
-- runtime home, defaulting to `~/.lilac/lilaccaps`
-- model assets/cache for the configured transcription engine under the runtime home
-- Codex/OpenClaw skill bootstrap files
+On Linux, an updater through v1.0.0 can replace the binary and then report
+`failed to resolve the installed executable`. If the new version is present, run
+`lilaccaps install` with the same config path to finish setup.
 
 For translation, use the Codex CLI with your existing Codex app ChatGPT login. Check that the
 CLI can access that login:
@@ -406,10 +358,10 @@ lilaccaps status
 lilaccaps doctor
 ```
 
-All generated subtitle and video outputs are written through a temporary path and renamed only
-after successful completion. Commands reject an output that resolves to an input file, including
-through a symlink or hard link. Per-run audio, overlay, and watermark scratch files are uniquely
-named and removed after both successful and failed runs.
+Subtitle and video commands finish writing to a temporary path before publishing. Commands
+reject an output that resolves to an input file, including through a symlink or hard link.
+Workflow renders keep a verified candidate if copying to a removable volume fails. Audio,
+overlay, and watermark scratch files use separate per-run paths.
 
 ## Configuration
 
@@ -422,6 +374,7 @@ Important values:
 - `release.github_repo`
 - `transcribe.engine`
 - `transcribe.language`
+- `transcribe.level_quiet_audio`
 - `transcribe.segmentation.chunk_seconds`
 - `transcribe.segmentation.overlap_seconds`
 - `transcribe.segmentation.mode`
@@ -470,10 +423,9 @@ are rejected so lifecycle commands cannot change meaning with the current workin
 `"en"`, `"zh"`, or `"ja"` to force transcription in a specific language. `--lang` on
 `lilaccaps transcribe` overrides the config value for a single run.
 
-With the default `whisper-rs` engine, `language = "auto"` samples the first 30 seconds for language
-detection and then transcribes with the detected language explicitly. That avoids the
-`detect_language=true` detect-only path in `whisper.cpp`. Faster-whisper performs its own language
-detection when no language is forced. Both engines report the effective language.
+With the default `whisper-rs` engine, `language = "auto"` samples up to 30 seconds from detected
+speech for language identification. This also applies to fixed-window decoding. Faster-whisper
+performs its own language detection. Both engines report the effective language.
 
 When you force a language on `whisper-rs`, `lilaccaps` tries:
 
@@ -484,10 +436,21 @@ When you force a language on `whisper-rs`, `lilaccaps` tries:
 - detected language with greedy decoding, if the requested attempts produce no text and detection
   succeeds with a different language
 
-If all attempts still produce no subtitle text, the terminal error includes per-attempt
-segment diagnostics.
+Silent audio returns `status = no_speech` and leaves the output path untouched. When the
+recogniser returns no captions and there are suspected noisy gaps, the standalone command
+returns `status = coverage_review_required`, prints the media timestamps and exits unsuccessfully.
+An existing subtitle file is preserved.
 
 ### Transcription engines
+
+Both engines keep gaps between audio packets and add the track's start time to generated cues.
+A track that begins two seconds into a video shifts its captions by two seconds.
+The default `level_quiet_audio = true` raises individually quiet passages in a temporary
+recognition copy. It preserves the original samples in normally recorded passages, including
+their quiet tails. When a gain copy exists, faster-whisper compares both readings with the
+same local model. It adopts the levelled reading only when it recovers well-supported wording
+and preserves most of the reliable wording from the original. Set the option to `false` to
+decode once at the original volume.
 
 `whisper-rs` remains the zero-Python default and supports `tiny`, `base`, `small`, `medium`, and
 their `.en` variants. It is the simpler installation and retains deterministic local adaptive-RMS
@@ -498,8 +461,8 @@ segmentation. For higher transcription quality, select faster-whisper with `larg
 lilaccaps transcribe input.mp4 --engine faster-whisper --model large-v3-turbo --lang zh
 ```
 
-The faster-whisper backend is a pinned PEP 723 Python helper managed entirely by `uv`; no pip or
-project virtual-environment workflow is required. Its model is downloaded into
+Transcription and dependency checks reuse one `uv` environment for the embedded PEP 723
+faster-whisper helper. Its model is downloaded into
 `$LILACCAPS_HOME/models/faster-whisper` on first use. It enables faster-whisper word timestamps and
 Silero VAD, reports `segmentation_strategy = silero-vad`, and feeds the same deterministic cue
 builder and QA path as `whisper-rs`. Selecting `--engine faster-whisper` without `--model`
@@ -511,13 +474,13 @@ automatically chooses `large-v3-turbo` when the configured model is incompatible
 | `faster-whisper` | `large-v3-turbo`, `large-v3` | Silero VAD in faster-whisper | higher-quality Mandarin and long-form transcription |
 
 The default `whisper-rs` path uses a deterministic 20 ms RMS analysis to derive an adaptive speech
-threshold, bridge short pauses, remove isolated noise bursts, pad detected speech, and omit long
-silent regions. Continuous speech is split into bounded 30-second windows with two seconds of
+threshold, bridge short pauses, reject isolated steady bursts, and retain short, varying syllables
+with their surrounding context. Continuous speech is split into bounded 30-second windows with two seconds of
 overlap. If no speech regions are detected, the command falls back to fixed overlapping windows.
 
 The overlap gives Whisper context on both sides of long-speech boundaries. Each overlapping region
 has one deterministic owner, and repeated or contained boundary cues are deduplicated before output,
-so shared context does not produce double subtitles. Set `mode = "fixed"` for the Phase 1 behavior.
+so shared context does not produce double subtitles. Set `mode = "fixed"` to always use fixed overlapping windows.
 Successful `whisper-rs` output reports `segmentation_strategy` (`speech`, `fixed`, or
 `fixed-fallback`) and `window_count`; stderr reports detected regions, threshold, and speech
 coverage. The segmentation settings below apply to `whisper-rs`; faster-whisper owns its Silero VAD
@@ -526,9 +489,22 @@ pass.
 Whisper token timestamps are the default cue source. UTF-8 token fragments are reassembled safely,
 special tokens are ignored, and cues are rebuilt at punctuation and pauses with balanced,
 language-aware character and duration limits. This is especially important for CJK text, where cue
-boundaries cannot rely on spaces. Successful output reports `cue_timing = word`; if token timing or
-reconstructed text fails integrity checks in any window, that window automatically uses the
-segment-based proportional splitter and output reports `mixed` or `segment-fallback`.
+boundaries cannot rely on spaces. When word timing conflicts with recognised wording, just that
+segment uses the original text and segment timing. The `cue_timing` field reports `word`,
+`mixed` or `segment-fallback`. Distinct utterances with the same start time share a multiline cue.
+
+Faster-whisper flags word confidence below 50%. For caption projects and `--cleanup`, it
+locally rechecks up to eight uncertain passages with fresh context. The readings and scores are
+available in the caption project's review. An uncertain language identification is also flagged.
+Confidence is a prompt to listen.
+
+Both engines also check intervals of at least one second for changes in low-frequency sound
+against a steady noise floor. They check gaps and passages containing only a bracketed
+description or credit. The generated captions keep their wording and timing. Brief fluctuations next to a spoken cue
+need repeated evidence. A `coverage_gap` finding gives the media
+timestamps to listen to. With partial captions, the nearest cue points to the gap in
+source and translation review. Up to eight intervals are shown, prioritising the longest.
+Speech fully buried in noise or covered by incorrect spoken text can still escape this check.
 
 Generated cues then pass through deterministic timing cleanup. Empty cues are removed, indexes are
 renumbered, timestamps are clamped to the media duration, short cues are extended when space permits,
@@ -548,6 +524,7 @@ Default quality settings:
 [transcribe]
 engine = "whisper-rs"
 language = "auto"
+level_quiet_audio = true
 
 [transcribe.segmentation]
 mode = "speech"
@@ -644,7 +621,10 @@ line_order = ["source", "ja", "en"]
 `lilaccaps translate` uses your existing Codex authentication and sends subtitle text to the
 configured model. It keeps cue timing and indexes unchanged and only rewrites cue text.
 Translation also writes `<output.srt>.review.json` containing per-target generation/verification
-reports and remaining issues. Review both files before burning captions into a video.
+reports, remaining issues and the SHA-256 of the published SRT. Each output has a hidden sibling
+directory for its lock and publication journal. After an interruption, rerun the same translation
+command to finish a pending publication. If you edited either output during recovery, the command
+preserves your edits and identifies the recovery directory. Review both files before burn-in.
 
 ## Uninstall
 
@@ -655,10 +635,11 @@ lilaccaps uninstall
 lilaccaps uninstall --yes
 ```
 
-Install creates a `.lilaccaps-runtime` ownership marker. Recursive uninstall refuses relative,
-symlinked, shallow, protected, or unmarked custom runtime directories before it removes the binary, config,
-or generated skill. The historical default `~/.lilac/lilaccaps` remains removable for compatibility
-with installations created before the marker was introduced.
+Choose a dedicated directory for a new custom runtime. Install can claim an empty directory or
+one containing only the selected config. Uninstall removes managed caches and generated files,
+preserves unrelated entries and reports any remaining runtime directory. For legacy markers
+and the historical unmarked default, it keeps nonempty cache directories because their original
+ownership is unknown. Edited skills and manuals are preserved across updates and uninstall.
 
 `burnin.font` defaults to `"auto"`, which lets the renderer choose a suitable font. The
 ImageMagick fallback prefers a CJK-capable font for CJK subtitles and a lighter Latin font
@@ -775,7 +756,7 @@ This project is usable now for:
 - text and image watermark rendering
 - installation and environment health reporting
 
-The v1 caption-project workflow composes these stages while keeping their standalone commands.
+Caption projects retain reviewed files, their revisions and the verification record for each render.
 
 ## License
 

@@ -48,7 +48,7 @@ pub fn run(args: InstallArgs) -> Result<()> {
     }
 
     ensure_dir(&paths.runtime_home)?;
-    ensure_runtime_marker(&paths.runtime_home)?;
+    ensure_runtime_marker(&paths.runtime_home, &paths.config_path)?;
     ensure_dir(&models_dir(&paths.runtime_home))?;
     ensure_dir(&tmp_dir(&paths.runtime_home))?;
     ensure_dir(&cargo_bin_dir()?)?;

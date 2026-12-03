@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +9,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 use crate::config::{Config, ConfigPaths, TranscribeEngine};
+
+mod appledouble;
+mod hash;
+mod publication;
+pub use appledouble::is_appledouble;
+pub use hash::{file_sha256, finish_sha256, sha256_bytes};
+pub(crate) use publication::rename_new;
+pub use publication::{
+    copy_verified_video, publish_new_directory, publish_new_file, sync_directory,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct CommandDependency {
@@ -158,7 +169,14 @@ impl ScopedTempPath {
     pub fn directory(parent: &Path, prefix: &str) -> Result<Self> {
         ensure_dir(parent)?;
         let path = unique_temp_path(parent, prefix, None);
-        fs::create_dir(&path)
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
             .with_context(|| format!("failed to create temporary directory {}", path.display()))?;
         Ok(Self {
             path,
@@ -167,8 +185,39 @@ impl ScopedTempPath {
         })
     }
 
+    /// Reserve a private sibling before writing captions or handing the path to FFmpeg.
+    pub fn private_file(
+        parent: &Path,
+        prefix: &str,
+        extension: Option<&str>,
+    ) -> Result<(Self, fs::File)> {
+        let path = unique_temp_path(parent, prefix, extension);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let handle = options
+            .open(&path)
+            .with_context(|| format!("failed to create temporary file {}", path.display()))?;
+        Ok((
+            Self {
+                path,
+                is_dir: false,
+                active: true,
+            },
+            handle,
+        ))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn keep(mut self) {
+        self.active = false;
     }
 
     pub fn persist(mut self, destination: &Path) -> Result<()> {
@@ -219,14 +268,47 @@ pub fn atomic_write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("lilaccaps-output");
-    let temporary = ScopedTempPath::file(parent_dir(path), prefix, Some("tmp"));
-    fs::write(temporary.path(), contents).with_context(|| {
+    let (temporary, mut file) =
+        ScopedTempPath::private_file(parent_dir(path), prefix, Some("tmp"))?;
+    file.write_all(contents.as_ref()).with_context(|| {
         format!(
             "failed to write temporary file {}",
             temporary.path().display()
         )
     })?;
+    drop(file);
+    preserve_destination_permissions(temporary.path(), path)?;
     temporary.persist(path)
+}
+
+/// Apply the existing file's access bits only after all private data has been written.
+pub fn preserve_destination_permissions(staged: &Path, destination: &Path) -> Result<()> {
+    let metadata = match fs::metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", destination.display()));
+        }
+    };
+    if !metadata.is_file() {
+        bail!(
+            "destination is not a regular file: {}",
+            destination.display()
+        );
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() & 0o777);
+    }
+    fs::set_permissions(staged, permissions).with_context(|| {
+        format!(
+            "failed to preserve permissions for {}",
+            destination.display()
+        )
+    })
 }
 
 pub fn cargo_bin_dir() -> Result<PathBuf> {
@@ -308,15 +390,94 @@ pub fn tmp_dir(runtime_home: &Path) -> PathBuf {
     runtime_home.join("tmp")
 }
 
-pub fn ensure_runtime_marker(runtime_home: &Path) -> Result<PathBuf> {
-    let marker = runtime_home.join(RUNTIME_MARKER_FILE);
-    atomic_write(&marker, "managed by lilaccaps\n")
-        .with_context(|| format!("failed to write runtime marker {}", marker.display()))?;
-    Ok(marker)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeOwnership {
+    Dedicated,
+    Legacy,
 }
 
-pub fn runtime_marker_path(runtime_home: &Path) -> PathBuf {
-    runtime_home.join(RUNTIME_MARKER_FILE)
+const DEDICATED_RUNTIME: &[u8] = b"dedicated lilaccaps runtime v2\n";
+const LEGACY_RUNTIME: &[u8] = b"managed by lilaccaps\n";
+
+fn runtime_ownership(runtime_home: &Path) -> Result<Option<RuntimeOwnership>> {
+    let marker = runtime_home.join(RUNTIME_MARKER_FILE);
+    let metadata = match fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    if metadata.is_file() && metadata.len() <= 64 {
+        match fs::read(&marker)?.as_slice() {
+            DEDICATED_RUNTIME => return Ok(Some(RuntimeOwnership::Dedicated)),
+            LEGACY_RUNTIME => return Ok(Some(RuntimeOwnership::Legacy)),
+            _ => {}
+        }
+    }
+    bail!("invalid lilaccaps runtime marker: {}", marker.display())
+}
+
+pub fn ensure_runtime_marker(runtime_home: &Path, config_path: &Path) -> Result<()> {
+    let directory = checked_runtime_directory(runtime_home)?;
+    for name in ["models", "tmp", "watermarks"] {
+        let path = directory.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_dir() => bail!(
+                "managed runtime path is not a real directory: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    if runtime_ownership(&directory)?.is_some() {
+        return Ok(());
+    }
+    // Config initialisation may already have created the runtime directory and
+    // placed the explicitly selected config in it. It confers ownership of no
+    // other entries, including a sibling hard link.
+    let config_in_home = parent_dir(config_path).canonicalize().ok().as_ref() == Some(&directory);
+    let default_runtime = is_default_runtime_directory(&directory)?;
+    let mut legacy_default = false;
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        if config_in_home && Some(entry.file_name().as_os_str()) == config_path.file_name() {
+            continue;
+        }
+        // Pre-marker releases and standalone commands can populate the default
+        // runtime before install. Keep their directory ownership conservative.
+        if default_runtime
+            && matches!(
+                entry.file_name().to_str(),
+                Some("tmp" | "models" | "watermarks" | "bootstrap.md")
+            )
+        {
+            legacy_default = true;
+            continue;
+        }
+        bail!(
+            "refusing to adopt nonempty unowned runtime home: {}",
+            directory.display()
+        );
+    }
+    let marker = directory.join(RUNTIME_MARKER_FILE);
+    // The exact, complete marker is required to authorise removal. Exclusive
+    // create also works on removable volumes without hard links or exclusive rename.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&marker)
+        .with_context(|| format!("failed to create runtime marker {}", marker.display()))?;
+    file.write_all(if legacy_default {
+        LEGACY_RUNTIME
+    } else {
+        DEDICATED_RUNTIME
+    })?;
+    file.sync_all()
+        .with_context(|| format!("failed to save runtime marker {}", marker.display()))
 }
 
 pub fn unique_temp_path(parent: &Path, prefix: &str, extension: Option<&str>) -> PathBuf {
@@ -367,7 +528,7 @@ pub fn paths_refer_to_same_file(left: &Path, right: &Path) -> Result<bool> {
     }
 }
 
-pub fn validate_runtime_home_for_removal(runtime_home: &Path) -> Result<PathBuf> {
+fn checked_runtime_directory(runtime_home: &Path) -> Result<PathBuf> {
     if !runtime_home.is_absolute() {
         bail!(
             "refusing to remove non-absolute runtime home: {}",
@@ -430,16 +591,88 @@ pub fn validate_runtime_home_for_removal(runtime_home: &Path) -> Result<PathBuf>
         );
     }
 
-    let default_runtime = home.join(".lilac").join("lilaccaps");
-    if !runtime_marker_path(&canonical).is_file() && canonical != default_runtime {
-        bail!(
+    Ok(canonical)
+}
+
+fn is_default_runtime_directory(directory: &Path) -> Result<bool> {
+    let home = dirs::home_dir()
+        .context("failed to detect home directory")?
+        .canonicalize()?;
+    Ok(directory == home.join(".lilac/lilaccaps"))
+}
+
+pub fn validate_runtime_home_for_removal(
+    runtime_home: &Path,
+) -> Result<(PathBuf, RuntimeOwnership)> {
+    let canonical = checked_runtime_directory(runtime_home)?;
+    let ownership = match runtime_ownership(&canonical)? {
+        Some(ownership) => ownership,
+        None if is_default_runtime_directory(&canonical)? => RuntimeOwnership::Legacy,
+        None => bail!(
             "refusing to remove unowned runtime home without {}: {}",
             RUNTIME_MARKER_FILE,
             canonical.display()
-        );
-    }
+        ),
+    };
+    Ok((canonical, ownership))
+}
 
-    Ok(canonical)
+pub fn remove_runtime_files(
+    directory: &Path,
+    ownership: RuntimeOwnership,
+    skill_path: &Path,
+) -> Result<()> {
+    let manual_path = skill_path.with_file_name("README.md");
+    for name in ["models", "tmp", "watermarks"] {
+        let path = directory.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        // A custom agent.skill_path may live under a runtime subdirectory.
+        // The document checks have already removed any unmodified copies.
+        let contains_kept_skill = [skill_path, manual_path.as_path()].iter().any(|document| {
+            fs::symlink_metadata(document).is_ok()
+                && parent_dir(document)
+                    .canonicalize()
+                    .is_ok_and(|parent| parent.starts_with(&path))
+        });
+        if ownership == RuntimeOwnership::Dedicated && !contains_kept_skill {
+            if name == "watermarks" {
+                for entry in fs::read_dir(&path)? {
+                    let entry = entry?;
+                    if let Some(name) = entry.file_name().to_str()
+                        && crate::watermark_presets::load(directory, name).is_ok()
+                    {
+                        crate::watermark_presets::remove(directory, name)?;
+                    }
+                }
+                remove_empty_directory(&path)?;
+            } else {
+                fs::remove_dir_all(&path)?;
+            }
+        } else {
+            // A legacy marker could have been placed in an arbitrary user's
+            // directory. Existing cache names don't establish ownership.
+            remove_empty_directory(&path)?;
+        }
+    }
+    let marker = directory.join(RUNTIME_MARKER_FILE);
+    if runtime_ownership(directory)?.is_some() {
+        fs::remove_file(marker)?;
+    }
+    remove_empty_directory(directory)
+}
+
+fn remove_empty_directory(path: &Path) -> Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("failed to remove directory {}", path.display())),
+    }
 }
 
 pub fn command_exists(name: &str) -> bool {
@@ -1051,6 +1284,22 @@ mod tests {
         fs::remove_dir_all(dir).expect("test directory should be removed");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_start_private_and_preserve_existing_access_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = ScopedTempPath::directory(&std::env::temp_dir(), "file-modes").unwrap();
+        let path = directory.path().join("captions.srt");
+        super::atomic_write(&path, b"private").unwrap();
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        for preserved in [0o600, 0o640, 0o400] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(preserved)).unwrap();
+            super::atomic_write(&path, b"updated").unwrap();
+            assert_eq!(mode(), preserved);
+        }
+    }
+
     #[test]
     fn runtime_removal_requires_owned_safe_directory() {
         let root = test_dir("remove");
@@ -1060,11 +1309,12 @@ mod tests {
             .expect_err("unmarked custom runtime should be rejected");
         assert!(error.to_string().contains("unowned runtime home"));
 
-        ensure_runtime_marker(&runtime_home).expect("runtime marker should be written");
+        ensure_runtime_marker(&runtime_home, &runtime_home.join("config.toml"))
+            .expect("runtime marker should be written");
         let validated = validate_runtime_home_for_removal(&runtime_home)
             .expect("marked custom runtime should be accepted");
         assert_eq!(
-            validated,
+            validated.0,
             runtime_home.canonicalize().expect("path should resolve")
         );
 
@@ -1083,7 +1333,11 @@ mod tests {
                 .expect("temporary test path should have a name"),
         );
         fs::create_dir_all(&runtime_home).expect("runtime home should be created");
-        ensure_runtime_marker(&runtime_home).expect("runtime marker should be written");
+        fs::write(
+            runtime_home.join(super::RUNTIME_MARKER_FILE),
+            super::DEDICATED_RUNTIME,
+        )
+        .unwrap();
 
         let error = validate_runtime_home_for_removal(&runtime_home)
             .expect_err("shallow runtime should be rejected");

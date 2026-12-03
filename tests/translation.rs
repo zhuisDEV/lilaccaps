@@ -1,6 +1,7 @@
 #![cfg(unix)]
 mod common;
 use common::Fixture;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -104,6 +105,11 @@ fn codex_translation_migrates_gemini_and_preserves_milliseconds() {
             "gpt-5.6-terra"
         );
         let srt = fs::read_to_string(fixture.0.join("output.srt")).unwrap();
+        let expected_hash: String = Sha256::digest(srt.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(report["output_sha256"], expected_hash);
         assert!(srt.contains("00:00:00,123 --> 00:00:01,987\nHello!\n你好！"));
         assert!(
             fs::read_to_string(fixture.0.join("prompt"))
@@ -254,4 +260,83 @@ output.write_text(json.dumps(result))
         fs::read_to_string(fixture.0.join("input.srt")).unwrap(),
         input
     );
+}
+
+#[test]
+fn replacing_translated_files_preserves_their_individual_access_modes() {
+    let fixture = Fixture::new();
+    setup(
+        &fixture,
+        "gpt-5.6-luna",
+        r#"{"cues":[{"cue_id":1,"text":"你好"}],"issues":[]}"#,
+        0,
+    );
+    let output = fixture.0.join("output.srt");
+    let report = fixture.0.join("output.srt.review.json");
+    fs::write(&output, "old srt").unwrap();
+    fs::write(&report, "old report").unwrap();
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&report, fs::Permissions::from_mode(0o640)).unwrap();
+    let result = run(&fixture);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        fs::metadata(output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(report).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[test]
+fn a_symlinked_review_destination_is_rejected_before_an_agent_call() {
+    let fixture = Fixture::new();
+    setup(
+        &fixture,
+        "gpt-5.6-luna",
+        r#"{"cues":[{"cue_id":1,"text":"你好"}],"issues":[]}"#,
+        0,
+    );
+    let review = fixture.0.join("output.srt.review.json");
+    std::os::unix::fs::symlink(fixture.0.join("unrelated"), &review).unwrap();
+    assert!(!run(&fixture).status.success());
+    assert!(review.is_symlink());
+    assert!(!fixture.0.join("args").exists());
+}
+
+#[test]
+fn unchanged_verification_warns_about_a_direct_bilingual_polarity_reversal() {
+    let fixture = Fixture::new();
+    setup(
+        &fixture,
+        "gpt-5.6-luna",
+        r#"{"cues":[{"cue_id":1,"text":"我们批准了。"}],"issues":[]}"#,
+        0,
+    );
+    fs::write(
+        fixture.0.join("input.srt"),
+        "1\n00:00:00,123 --> 00:00:01,987\nWe did not approve it.\n\n",
+    )
+    .unwrap();
+    let output = run(&fixture);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.0.join("output.srt.review.json")).unwrap())
+            .unwrap();
+    let issue = &report["targets"][0]["review"]["issues"][0];
+    assert_eq!(issue["kind"], "meaning_alignment");
+    assert!(issue["message"].as_str().unwrap().contains("negation"));
+    let prompt = fs::read_to_string(fixture.0.join("prompt")).unwrap();
+    let verify: serde_json::Value =
+        serde_json::from_str(prompt.split_once("Input JSON:\n").unwrap().1).unwrap();
+    assert_eq!(verify["known_issues"][0], *issue);
 }

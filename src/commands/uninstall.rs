@@ -5,8 +5,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::cli::UninstallArgs;
 use crate::config::load_config;
-use crate::integration::remove_generated_skill_file;
-use crate::runtime::{install_binary_path, validate_runtime_home_for_removal};
+use crate::integration::{remove_generated_bootstrap, remove_generated_skill_file};
+use crate::runtime::{
+    install_binary_path, remove_runtime_files, validate_runtime_home_for_removal,
+};
 
 pub fn run(args: UninstallArgs) -> Result<()> {
     let loaded = load_config(args.config_path)?;
@@ -31,9 +33,8 @@ pub fn run(args: UninstallArgs) -> Result<()> {
 
     let removed_skill = remove_generated_skill_file(&loaded.config.agent.skill_path)?;
 
-    if let Some(runtime_home) = validated_runtime_home {
-        fs::remove_dir_all(&runtime_home)
-            .with_context(|| format!("failed to remove runtime home {}", runtime_home.display()))?;
+    if validated_runtime_home.is_some() {
+        remove_generated_bootstrap(&loaded.paths, &loaded.config)?;
     }
 
     if path_entry_exists(&loaded.paths.config_path)? {
@@ -43,6 +44,13 @@ pub fn run(args: UninstallArgs) -> Result<()> {
                 loaded.paths.config_path.display()
             )
         })?;
+    }
+
+    if let Some((directory, ownership)) = validated_runtime_home {
+        remove_runtime_files(&directory, ownership, &loaded.config.agent.skill_path)?;
+        if directory.exists() {
+            eprintln!("preserved_runtime_files = {}", directory.display());
+        }
     }
 
     if path_entry_exists(&binary_path)? {
