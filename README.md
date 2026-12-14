@@ -5,9 +5,9 @@
 [![Rust](https://img.shields.io/badge/language-Rust-orange.svg)](https://rust-lang.org/)
 
 `lilaccaps` transcribes local recordings, reviews and translates subtitles with Codex, and renders
-captioned video. **v1.1.0** improves recognition of quiet passages, flags possible missed speech and carries unresolved
-findings through source review, translation and acceptance. Existing installations can upgrade with
-`lilaccaps update`. [Upgrade instructions](#update)
+captioned video. **v1.1.1** defaults to GPT-6.1 Terra for source cleanup, translation and verification.
+It retains the improvements to quiet speech recognition and caption review from v1.1.0.
+See the [upgrade instructions](#update) to change saved model settings.
 
 ## Caption projects
 
@@ -156,7 +156,7 @@ The command model stays explicit:
 
 | Transcribe | Translate | Burn-in | Watermark | Lifecycle |
 | --- | --- | --- | --- | --- |
-| Extract audio with `ffmpeg`, transcribe with `whisper-rs` or faster-whisper, write `.srt` | Generate with GPT-5.6-Luna and verify with GPT-5.6-Terra through Codex | Render an existing subtitle file into video | Apply text or image watermarks with ffmpeg plus ImageMagick fallback | Install, status, update, and uninstall support |
+| Extract audio with `ffmpeg`, transcribe with `whisper-rs` or faster-whisper, write `.srt` | Generate and verify translations with GPT-6.1 Terra through Codex | Render an existing subtitle file into video | Apply text or image watermarks with ffmpeg plus ImageMagick fallback | Install, status, update, and uninstall support |
 | Local-first subtitle timing, VAD, QA, and optional text-only Codex cleanup | Cue timing and indexes stay unchanged | Primary renderer uses `ffmpeg` subtitle filters when available | Position, opacity, size, and margin are explicit | Configured with `lilaccaps.toml` and `LILACCAPS_HOME` |
 | Output path is explicit | Translation output is explicit | Fallback renderer uses ImageMagick overlays when needed | Output path is explicit | Codex/OpenClaw skill bootstrap is supported |
 
@@ -222,17 +222,17 @@ An explicit `OPENCLAW_HOME` selects its skill directory instead. Existing `agent
 settings and customised skills are preserved. Generated skills and their generated manuals
 are refreshed together.
 
-Install v1.1.0 on macOS with managed Homebrew dependencies.
+Install v1.1.1 on macOS with managed Homebrew dependencies.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zhuisDEV/lilaccaps/v1.1.0/install.sh | sh -s -- --tag v1.1.0 --fix
+curl -fsSL https://raw.githubusercontent.com/zhuisDEV/lilaccaps/v1.1.1/install.sh | sh -s -- --tag v1.1.1 --fix
 ```
 
 The script builds the tagged release with Cargo, then runs the installed binary to initialise
 the runtime, model and skill. On Linux and systems with externally managed dependencies, omit `--fix`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zhuisDEV/lilaccaps/v1.1.0/install.sh | sh -s -- --tag v1.1.0
+curl -fsSL https://raw.githubusercontent.com/zhuisDEV/lilaccaps/v1.1.1/install.sh | sh -s -- --tag v1.1.1
 ```
 
 Set `LILACCAPS_INSTALL_ROOT` to an absolute path to use a Cargo install root other than
@@ -244,7 +244,7 @@ You can also install the same release directly with Cargo on macOS.
 
 ```bash
 brew install ffmpeg-full cmake imagemagick
-cargo install --git https://github.com/zhuisDEV/lilaccaps.git --tag v1.1.0 --locked --force lilaccaps
+cargo install --git https://github.com/zhuisDEV/lilaccaps.git --tag v1.1.1 --locked --force lilaccaps
 "${CARGO_HOME:-$HOME/.cargo}/bin/lilaccaps" install
 ```
 
@@ -303,13 +303,26 @@ Rust 1.89 or newer and CMake. With macOS Homebrew it also refreshes `ffmpeg-full
 your own management, use `lilaccaps update --skip-dependencies`. For a custom configuration,
 pass the same `--config-path /path/to/lilaccaps.toml` to `update`.
 
-Check the first line of `lilaccaps --version` for the installed version. It reads `lilaccaps 1.1.0`
+Check the first line of `lilaccaps --version` for the installed version. It reads `lilaccaps 1.1.1`
 for this release. Version checks can also report a newer release when GitHub is reachable.
 Setup refreshes generated skill and manual files and preserves local edits. Projects created
 with earlier releases can be reopened with `lilaccaps workflow status <project> --json`.
 This includes projects from `1.0.2-dev` with reviewed imports, separate stage contexts and
 saved acceptance. For a project started with a custom profile or runtime, supply the original
 trusted `--config-path` when resuming or rendering.
+
+Upgrading preserves saved Codex model choices, including GPT-5.6 models. To switch all three
+settings to GPT-6.1 Terra, edit the corresponding entries in `~/.lilac/lilaccaps/lilaccaps.toml`
+or your custom config. Add any missing keys to the existing sections.
+
+```toml
+[transcribe.cleanup]
+model = "gpt-6.1-terra"
+
+[translate]
+model = "gpt-6.1-terra"
+review_model = "gpt-6.1-terra"
+```
 
 On Linux, an updater through v1.0.0 can replace the binary and then report
 `failed to resolve the installed executable`. If the new version is present, run
@@ -587,7 +600,7 @@ max_lines = 2
 [transcribe.cleanup]
 enabled = false
 command = "codex"
-model = "gpt-5.6-terra"
+model = "gpt-6.1-terra"
 reasoning_effort = "medium"
 ```
 
@@ -627,18 +640,18 @@ on `PATH` or an absolute path to a specific Codex binary; relative command paths
 
 ### Translation through Codex
 
-`translate.command` defaults to `"codex"`, and `translate.model` defaults to `"gpt-5.6-luna"`.
-Generation uses that model; verification defaults to `translate.review_model = "gpt-5.6-terra"`
-and `translate.review_reasoning_effort = "medium"`. Both stages are independently configurable,
-and their model names are recorded in the review report.
-The routing-prefixed form `"openai/gpt-5.6-luna"` is also accepted. `translate.reasoning_effort`
-defaults to `"medium"` and accepts `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"`.
+`translate.command` defaults to `"codex"`. Generation (`translate.model`) and verification
+(`translate.review_model`) both default to `"gpt-6.1-terra"`. You can configure each stage
+independently. The review report records both model names.
+The routing-prefixed form `"openai/gpt-6.1-terra"` is also accepted. `translate.reasoning_effort`
+and `translate.review_reasoning_effort` default to `"medium"` and accept `"low"`, `"medium"`,
+`"high"`, `"xhigh"`, or `"max"`.
 Lilaccaps passes the effort explicitly so translation does not inherit a different global Codex
 reasoning setting. `translate.command` may be an executable name on `PATH` or an absolute path
 to a Codex binary.
 
 Gemini translation is retired. Existing `gemini-*` translation model settings are automatically
-mapped to `"gpt-5.6-luna"` when configuration loads; install and update persist that migration.
+mapped to `"gpt-6.1-terra"` when configuration loads. Install and update save that migration.
 
 `translate.append` defaults to `true`, which means translated lines are appended below the original cue text.
 `translate.default_targets` can provide default `--to` languages for `lilaccaps translate`.
@@ -649,9 +662,9 @@ Example:
 ```toml
 [translate]
 command = "codex"
-model = "gpt-5.6-luna"
+model = "gpt-6.1-terra"
 reasoning_effort = "medium"
-review_model = "gpt-5.6-terra"
+review_model = "gpt-6.1-terra"
 review_reasoning_effort = "medium"
 append = true
 default_targets = ["en", "ja"]

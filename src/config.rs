@@ -12,7 +12,7 @@ use crate::runtime::atomic_write;
 
 const DEFAULT_RUNTIME_HOME: &str = "~/.lilac/lilaccaps";
 const CONFIG_FILE_NAME: &str = "lilaccaps.toml";
-const DEFAULT_TRANSLATE_MODEL: &str = "gpt-5.6-luna";
+const DEFAULT_CODEX_MODEL: &str = "gpt-6.1-terra";
 
 #[derive(Debug, Clone)]
 pub struct ConfigPaths {
@@ -395,7 +395,7 @@ pub fn default_transcribe_cleanup_reasoning_effort() -> String {
 }
 
 pub fn default_transcribe_cleanup_model() -> String {
-    "gpt-5.6-terra".to_string()
+    DEFAULT_CODEX_MODEL.to_string()
 }
 
 pub fn default_burnin_font() -> String {
@@ -431,11 +431,11 @@ pub fn default_burnin_outline_width() -> u32 {
 }
 
 pub fn default_translate_model() -> String {
-    DEFAULT_TRANSLATE_MODEL.to_string()
+    DEFAULT_CODEX_MODEL.to_string()
 }
 
 pub fn default_translate_review_model() -> String {
-    "gpt-5.6-terra".to_string()
+    DEFAULT_CODEX_MODEL.to_string()
 }
 
 pub fn default_translate_append() -> bool {
@@ -832,7 +832,7 @@ mod tests {
         assert!(!config.transcribe.cleanup.enabled);
         assert_eq!(config.transcribe.cleanup.reasoning_effort, "medium");
         assert_eq!(config.transcribe.cleanup.command, "codex");
-        assert_eq!(config.transcribe.cleanup.model, "gpt-5.6-terra");
+        assert_eq!(config.transcribe.cleanup.model, "gpt-6.1-terra");
         assert_eq!(config.burnin.font, "auto");
         assert_eq!(config.burnin.colour, "auto");
         assert_eq!(config.burnin.size, 0);
@@ -842,9 +842,9 @@ mod tests {
         assert_eq!(config.burnin.outline.colour, "black");
         assert_eq!(config.burnin.outline.width, 2);
         assert!(config.burnin.styles.is_empty());
-        assert_eq!(config.translate.model, "gpt-5.6-luna");
+        assert_eq!(config.translate.model, "gpt-6.1-terra");
         assert_eq!(config.translate.reasoning_effort, "medium");
-        assert_eq!(config.translate.review_model, "gpt-5.6-terra");
+        assert_eq!(config.translate.review_model, "gpt-6.1-terra");
         assert_eq!(config.translate.review_reasoning_effort, "medium");
         assert_eq!(config.translate.command, "codex");
         assert!(config.translate.append);
@@ -911,7 +911,7 @@ id = "base"
         assert_eq!(config.burnin.outline.width, 2);
         assert!(config.burnin.styles.is_empty());
         assert_eq!(config.translate.model, "gemini-3.1-flash-lite-preview");
-        assert_eq!(config.translate.review_model, "gpt-5.6-terra");
+        assert_eq!(config.translate.review_model, "gpt-6.1-terra");
         assert_eq!(config.translate.review_reasoning_effort, "medium");
         assert!(config.translate.append);
         assert!(config.translate.default_targets.is_empty());
@@ -931,8 +931,26 @@ id = "base"
         assert!(rendered.contains("min_silence_ms = 350"));
         assert!(rendered.contains("[transcribe.cues]"));
         assert!(rendered.contains("[transcribe.cleanup]"));
-        assert!(rendered.contains("review_model = \"gpt-5.6-terra\""));
+        assert!(rendered.contains("review_model = \"gpt-6.1-terra\""));
         assert!(rendered.contains("review_reasoning_effort = \"medium\""));
+    }
+
+    #[test]
+    fn omitted_codex_models_use_terra_and_saved_choices_are_preserved() {
+        let mut config = default_config().unwrap();
+        config.transcribe.cleanup = toml::from_str("enabled = false").unwrap();
+        config.translate = toml::from_str("append = true").unwrap();
+        assert_eq!(config.transcribe.cleanup.model, "gpt-6.1-terra");
+        assert_eq!(config.translate.model, "gpt-6.1-terra");
+        assert_eq!(config.translate.review_model, "gpt-6.1-terra");
+
+        config.transcribe.cleanup.model = "gpt-5.6-terra".into();
+        config.translate.model = "gpt-5.6-luna".into();
+        config.translate.review_model = "gpt-6-astra".into();
+        assert!(!migrate_managed_defaults(&mut config));
+        assert_eq!(config.transcribe.cleanup.model, "gpt-5.6-terra");
+        assert_eq!(config.translate.model, "gpt-5.6-luna");
+        assert_eq!(config.translate.review_model, "gpt-6-astra");
     }
 
     #[test]
@@ -953,7 +971,7 @@ id = "base"
         config.release.github_repo = None;
 
         assert!(migrate_managed_defaults(&mut config));
-        assert_eq!(config.translate.model, "gpt-5.6-luna");
+        assert_eq!(config.translate.model, "gpt-6.1-terra");
         assert_eq!(config.translate.reasoning_effort, "medium");
         assert_eq!(config.translate.command, "codex");
         assert_eq!(

@@ -19,8 +19,11 @@ burn-in, finish the review, record acceptance and render within that scope.
 - Check `source_review_ready` and `translation_ready` for agent work. Each stage can select its
   existing login with `transcribe.cleanup.codex_home` or `translate.codex_home`. Preserve those
   settings when invoking lilaccaps from Codex or OpenClaw.
+- Source cleanup, translation and verification default to `gpt-6.1-terra` with `medium` reasoning.
+  Upgrades preserve saved Codex model choices. To switch all three, set `transcribe.cleanup.model`,
+  `translate.model` and `translate.review_model` to `"gpt-6.1-terra"` in the active config.
 - When the user requests an upgrade, run `lilaccaps update`, then check the first line of
-  `lilaccaps --version`. This release reports `lilaccaps 1.1.0`. Building requires Rust 1.89+
+  `lilaccaps --version`. This release reports `lilaccaps 1.1.1`. Building requires Rust 1.89+
   and CMake. Use `--skip-dependencies` to skip managed Homebrew updates and pass
   `--config-path` if the user has a custom configuration. Linux package management is separate.
 

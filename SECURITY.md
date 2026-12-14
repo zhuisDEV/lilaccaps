@@ -21,7 +21,7 @@ does not contain private media or API keys.
   login from the inherited `CODEX_HOME`. Lilaccaps does not read or copy OAuth tokens, and Gemini
   API credentials are no longer used. Translation ignores Codex user configuration and explicitly
   selects the OpenAI provider, ChatGPT login method, and configured reasoning effort (default
-  `medium` for `gpt-5.6-luna`).
+  `medium` for `gpt-6.1-terra`).
 - Translation sends cue IDs, timings and subtitle text to Codex in an ephemeral session with a read-only sandbox and
   a dedicated temporary working directory. Structured output is validated before publication;
   cue timing and indexes are preserved. Source audio and video are not sent for translation.

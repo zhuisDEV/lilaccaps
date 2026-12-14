@@ -36,6 +36,8 @@ if sys.argv[1:] == ["exec", "--help"]:
 if sys.argv[1:] == ["login", "status"]:
     print("Logged in using ChatGPT")
     sys.exit(0)
+assert sys.argv[sys.argv.index("--model") + 1] == "gpt-6.1-terra"
+assert 'model_reasoning_effort="medium"' in sys.argv
 prompt = json.loads(sys.stdin.read().split("Input JSON:\n", 1)[1])
 assert all(key not in json.dumps(prompt) for key in ['"start_ms"', '"end_ms"'])
 cue_id = prompt["cues"][0]["cue_id"]
