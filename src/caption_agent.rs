@@ -1749,7 +1749,7 @@ else:
         assert_eq!(reviewed.report.review_mode, "text_only");
         assert_eq!(
             reviewed.report.verification_model.as_deref(),
-            Some("gpt-5.6-terra")
+            Some("gpt-6.1-terra")
         );
         assert_eq!(
             std::fs::read_dir(runtime.path().join("tmp"))
@@ -1761,15 +1761,15 @@ else:
 
     #[cfg(unix)]
     #[test]
-    fn stronger_verifier_receives_connected_comparison_context_and_its_own_effort() {
+    fn separate_verifier_receives_connected_comparison_context_and_its_own_effort() {
         let (runtime, mut config) = mock(
             r#"
 model = args[args.index("--model") + 1]
 if data["stage"] == "generate":
-    assert model == "gpt-5.6-luna"
+    assert model == "gpt-6-luna"
     assert 'model_reasoning_effort="medium"' in args
 else:
-    assert model == "gpt-5.6-terra"
+    assert model == "gpt-6.1-terra"
     assert 'model_reasoning_effort="high"' in args
     assert "comparison direction" in prompt
     assert "qualifier attachment" in prompt
@@ -1782,6 +1782,7 @@ if data["stage"] == "verify":
     assert comparison["draft_text"] == comparison["source_text"]
 "#,
         );
+        config.model = "gpt-6-luna".into();
         config.review_reasoning_effort = "high".into();
         let source = [
             (7, "We brought in $20 trillion."),
@@ -1800,10 +1801,10 @@ if data["stage"] == "verify":
         .collect::<Vec<_>>();
         let reviewed = translate_cues(runtime.path(), &config, "zh-hans", &source, "").unwrap();
         assert_eq!(reviewed.cues, source);
-        assert_eq!(reviewed.report.model, "gpt-5.6-luna");
+        assert_eq!(reviewed.report.model, "gpt-6-luna");
         assert_eq!(
             reviewed.report.verification_model.as_deref(),
-            Some("gpt-5.6-terra")
+            Some("gpt-6.1-terra")
         );
         assert_eq!(requests(runtime.path()).len(), 2);
         let comparison_only = utterance_context(&source, None, 2..3);

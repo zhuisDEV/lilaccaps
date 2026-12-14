@@ -129,7 +129,7 @@ fn codex_translation_migrates_gemini_and_preserves_milliseconds() {
     for model in [
         "gemini-3.1-flash-lite",
         "gemini-3.1-flash-lite-preview",
-        "openai/gpt-5.6-luna",
+        "openai/gpt-6.1-terra",
     ] {
         let fixture = Fixture::new();
         setup(
@@ -146,7 +146,7 @@ fn codex_translation_migrates_gemini_and_preserves_milliseconds() {
         );
         let args = fs::read_to_string(fixture.0.join("args")).unwrap();
         for required in [
-            "--model\ngpt-5.6-terra\n",
+            "--model\ngpt-6.1-terra\n",
             "model_reasoning_effort=\"medium\"",
             "--ignore-user-config",
             "forced_login_method=\"chatgpt\"",
@@ -158,7 +158,7 @@ fn codex_translation_migrates_gemini_and_preserves_milliseconds() {
         assert!(
             fs::read_to_string(fixture.0.join("args.generate"))
                 .unwrap()
-                .contains("--model\ngpt-5.6-luna\n")
+                .contains("--model\ngpt-6.1-terra\n")
         );
         let report: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(fixture.0.join("output.srt.review.json")).unwrap(),
@@ -167,10 +167,10 @@ fn codex_translation_migrates_gemini_and_preserves_milliseconds() {
         assert_eq!(report["targets"][0]["review"]["generation_passes"], 1);
         assert_eq!(report["targets"][0]["review"]["verification_passes"], 1);
         assert_eq!(report["targets"][0]["review"]["review_mode"], "text_only");
-        assert_eq!(report["targets"][0]["review"]["model"], "gpt-5.6-luna");
+        assert_eq!(report["targets"][0]["review"]["model"], "gpt-6.1-terra");
         assert_eq!(
             report["targets"][0]["review"]["verification_model"],
-            "gpt-5.6-terra"
+            "gpt-6.1-terra"
         );
         let srt = fs::read_to_string(fixture.0.join("output.srt")).unwrap();
         let expected_hash: String = Sha256::digest(srt.as_bytes())
